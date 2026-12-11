@@ -13,6 +13,7 @@ from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 from typing_extensions import TypedDict
 
+from .attachment_search import AttachmentIndex
 from .auth import Authentication, CoursesError
 from .http import Portal
 from .materials import Materials
@@ -91,6 +92,35 @@ class Attachments(TypedDict):
     next_cursor: int | None
 
 
+class PageHit(TypedDict):
+    page: int | None
+    label: str | None
+    snippet: str
+
+
+class AttachmentMatch(TypedDict):
+    title: str
+    url: str
+    filename: str
+    found_on: PageRef
+    matching_pages: list[int | None]
+    pages: list[PageHit]
+
+
+class AttachmentMatches(TypedDict):
+    source: str
+    complete: bool
+    files_searched: int
+    files_pending: int
+    files_failed: int
+    files_truncated: int
+    rate_limited: bool
+    retry_after_seconds: int | None
+    cache_limited: bool
+    results: list[AttachmentMatch]
+    next_cursor: int | None
+
+
 class ContentMatch(TypedDict):
     title: str
     url: str
@@ -143,6 +173,7 @@ def create_server(config):
     auth = Authentication(config)
     portal = Portal(auth)
     materials = Materials(portal)
+    attachment_index = AttachmentIndex(materials)
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -153,6 +184,7 @@ def create_server(config):
             auth.token = auth.refresh_token = auth.username = auth.password = None
             portal.protected_urls.clear()
             materials.clear_session_caches()
+            attachment_index.clear()
 
     server = FastMCP(
         "FIT Courses",
@@ -204,6 +236,20 @@ def create_server(config):
     ) -> ContentMatches:
         """Search HTML teaching material within one course or SZZ/SFE site. Follow next_cursor for more matches. A partial crawl may miss matches."""
         return await materials.search_content(code, snapshot, query, cursor, ctx)
+
+    @server.tool(annotations=READ_ONLY_REMOTE)
+    async def search_attachments(
+        code: str,
+        query: str,
+        ctx: Context,
+        snapshot: str = "all",
+        extension: str = "",
+        cursor: int = 0,
+    ) -> AttachmentMatches:
+        """Search inside the PDFs and text/code files linked from a course or SZZ/SFE site; each result is one file with all matching PDF pages (matching_pages; [null] for non-PDF files) and snippets for the first five. Each call indexes up to 40 new files in about 40 s and reuses them later in the session: wait retry_after_seconds if rate_limited. If cache_limited, narrow by extension. Otherwise repeat at cursor 0 while files_pending decreases, then follow next_cursor. Report incomplete coverage. Optional extension (e.g. pdf) narrows the files."""
+        return await attachment_index.search(
+            code, snapshot, query, extension, cursor, ctx
+        )
 
     @server.tool(annotations=READ_ONLY_REMOTE)
     async def read_page(

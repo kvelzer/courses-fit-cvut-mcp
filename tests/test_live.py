@@ -28,6 +28,7 @@ async def test_installed_server(tmp_path):
             "find_courses",
             "list_pages",
             "list_attachments",
+            "search_attachments",
             "search_course_content",
             "read_page",
             "get_attachment",
@@ -75,6 +76,10 @@ async def test_installed_server(tmp_path):
         assert pdf_url in {row["url"] for row in szz_pdfs["results"]}
         listed = await call("get_attachment", code="SZZ", url=pdf_url)
         assert listed["pages"]
+        search = await call(
+            "search_attachments", code="SZZ", query="zkouška", extension="pdf"
+        )
+        assert search["files_searched"] > 0
         archive = await call("read_page", code="BI-3DT.1", snapshot="B232")
         assert "/@B232/" in archive["source"] and archive["text"]
         if env_file:

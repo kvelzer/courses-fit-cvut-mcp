@@ -6,6 +6,7 @@ import sys
 
 MAX_PAGES_PER_CALL = 30
 TEXT_BUDGET = 16000
+FULL_TEXT_BUDGET = 2_000_000
 
 
 def _resolve(obj):
@@ -104,6 +105,27 @@ def extract(data, start, end, offset):
     }
 
 
+def full_text(data, char_budget=FULL_TEXT_BUDGET):
+    """Extract every page's text for indexing, stopping at a total character budget."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    try:
+        labels = reader.page_labels
+    except (AttributeError, KeyError, TypeError, ValueError):
+        labels = []
+    rows = []
+    for number, page_obj in enumerate(reader.pages, start=1):
+        text = " ".join((page_obj.extract_text() or "").split())
+        if len(text) > char_budget:
+            text = text[:char_budget]
+        char_budget -= len(text)
+        rows.append({"page": number, "label": page_label(labels, number), "text": text})
+        if char_budget <= 0:
+            return {"pages": rows, "total_pages": len(reader.pages), "truncated": True}
+    return {"pages": rows, "total_pages": len(reader.pages), "truncated": False}
+
+
 def page_info(data, number):
     from pypdf import PdfReader
 
@@ -143,6 +165,8 @@ if __name__ == "__main__":
     raw = sys.stdin.buffer.read()
     if len(sys.argv) == 3 and sys.argv[1] == "info":
         result = page_info(raw, int(sys.argv[2]))
+    elif len(sys.argv) == 2 and sys.argv[1] == "text":
+        result = full_text(raw)
     else:
         result = extract(raw, *map(int, sys.argv[1:]))
     print(json.dumps(result))

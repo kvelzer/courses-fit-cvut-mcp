@@ -397,13 +397,152 @@ async def test_list_attachments_from_crawled_pages():
         }
         assert by_url[ROOT + "syllabus.pdf"]["found_on"]["url"] == ROOT
         pdfs = await site.list_attachments("BI-DEMO", "B232", "", ".PDF", 0, context())
-        assert {r["filename"] for r in pdfs["results"]} == {"syllabus.pdf", "slides 1.pdf"}
+        assert {r["filename"] for r in pdfs["results"]} == {
+            "syllabus.pdf",
+            "slides 1.pdf",
+        }
         task = await site.list_attachments("BI-DEMO", "B232", "task", "", 0, context())
         assert [r["filename"] for r in task["results"]] == ["task.zip"]
         # Listed attachments are discovered references, so get_attachment accepts them.
         assert await site.reference(
             "all", "BI-DEMO", ROOT + "task.zip", "attachment"
         ) == (ROOT, ROOT + "task.zip")
+
+
+def text_pdf(*pages):
+    """Build a tiny PDF whose pages contain the given Helvetica text lines."""
+    count = len(pages)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids ["
+        + b" ".join(b"%d 0 R" % (4 + 2 * i) for i in range(count))
+        + b"] /Count %d >>" % count,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i, text in enumerate(pages):
+        stream = b"BT /F1 12 Tf 20 100 Td (" + text.encode("latin-1") + b") Tj ET"
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] "
+            b"/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % (5 + 2 * i)
+        )
+        objects.append(
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream"
+        )
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        xref,
+    )
+    return bytes(out)
+
+
+@pytest.mark.asyncio
+async def test_search_attachments_finds_pdf_pages_and_code(monkeypatch):
+    from fit_courses import attachment_search
+
+    files = {
+        ROOT + "lecture.pdf": (
+            "application/pdf",
+            text_pdf("Introduction to graphs", "Dijkstra shortest paths", "Summary"),
+        ),
+        ROOT + "lab/solution.py": ("text/x-python", b"# Dijkstra with a binary heap\n"),
+        ROOT + "lab/data.zip": ("application/zip", b"PK\x03\x04 Dijkstra"),
+        ROOT + "broken.pdf": ("application/pdf", b"%PDF-1.4 not really"),
+    }
+    homepage = """<main><h1>Overview</h1><a href="lecture.pdf">Lecture 1</a>
+        <a href="lab/">Lab</a><a href="broken.pdf">Broken</a></main>"""
+    lab = """<main><h1>Lab</h1><a href="solution.py">Solution</a>
+        <a href="data.zip">Data</a></main>"""
+    fetched = []
+
+    def respond(request):
+        url = str(request.url)
+        fetched.append(url)
+        if url == ROOT:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/html"}, text=homepage
+            )
+        if url == ROOT + "lab/":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=lab)
+        if url in files:
+            media, content = files[url]
+            return httpx.Response(200, headers={"Content-Type": media}, content=content)
+        return httpx.Response(404)
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        site = Materials(portal)
+        site.home = AsyncMock(return_value=ROOT)
+        index = attachment_search.AttachmentIndex(site)
+
+        result = await index.search("BI-DEMO", "B232", "  DIJKSTRA ", "", 0, context())
+        hits = {(r["filename"], tuple(r["matching_pages"])) for r in result["results"]}
+        assert hits == {("lecture.pdf", (2,)), ("solution.py", (None,))}
+        assert result["files_searched"] == 2 and result["files_failed"] == 1
+        assert result["files_pending"] == 0 and result["complete"] is False
+        assert ROOT + "lab/data.zip" not in fetched
+        pdf_hit = next(r for r in result["results"] if r["filename"] == "lecture.pdf")
+        assert pdf_hit["pages"][0]["label"] == "2"
+        assert "Dijkstra shortest paths" in pdf_hit["pages"][0]["snippet"]
+        assert pdf_hit["found_on"] == {"title": "Overview", "url": ROOT}
+
+        # The second search reuses extracted text without downloading again.
+        before = len(fetched)
+        only_pdf = await index.search("BI-DEMO", "B232", "summary", "pdf", 0, context())
+        assert [(r["filename"], r["matching_pages"]) for r in only_pdf["results"]] == [
+            ("lecture.pdf", [3])
+        ]
+        assert len(fetched) == before
+        # Hits are discovered references that get_attachment accepts.
+        page = await site.attachment(
+            "BI-DEMO", "B232", pdf_hit["url"], 2, 2, 0, context()
+        )
+        assert "Dijkstra" in page["pages"][0]["text"]
+        with pytest.raises(CoursesError, match="INVALID_QUERY"):
+            await index.search("BI-DEMO", "B232", " ", "", 0, context())
+
+
+@pytest.mark.asyncio
+async def test_search_attachments_spreads_work_across_calls(monkeypatch):
+    from fit_courses import attachment_search
+
+    monkeypatch.setattr(attachment_search, "MAX_NEW_FILES_PER_CALL", 2)
+    links = "".join(f'<a href="n{i}.txt">Note {i}</a>' for i in range(5))
+
+    def respond(request):
+        url = str(request.url)
+        if url == ROOT:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text=f"<main><h1>H</h1>{links}</main>",
+            )
+        return httpx.Response(
+            200, headers={"Content-Type": "text/plain"}, text="needle " + url
+        )
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        site = Materials(portal)
+        site.home = AsyncMock(return_value=ROOT)
+        index = attachment_search.AttachmentIndex(site)
+        pending = []
+        for _ in range(3):
+            result = await index.search("BI-DEMO", "B232", "needle", "", 0, context())
+            pending.append(result["files_pending"])
+        assert pending == [3, 1, 0]
+        assert result["complete"] is True and len(result["results"]) == 5
 
 
 @pytest.mark.asyncio
@@ -460,8 +599,12 @@ async def test_attachment_pdf_cache_text_file_and_image_render():
             ROOT + "archive.zip": "attachment",
         }
         # Two paginated PDF calls + image render should fetch the PDF only ONCE.
-        p1 = await site.attachment("BI-DEMO", "B232", ROOT + "slides.pdf", 1, 1, 0, context())
-        p2 = await site.attachment("BI-DEMO", "B232", ROOT + "slides.pdf", 2, 3, 0, context())
+        p1 = await site.attachment(
+            "BI-DEMO", "B232", ROOT + "slides.pdf", 1, 1, 0, context()
+        )
+        p2 = await site.attachment(
+            "BI-DEMO", "B232", ROOT + "slides.pdf", 2, 3, 0, context()
+        )
         assert p1["total_pages"] == 3 and len(p2["pages"]) == 2
         assert p1["pages"][0]["image_count"] == 0
         meta, jpeg = await site.attachment_image(
@@ -472,11 +615,15 @@ async def test_attachment_pdf_cache_text_file_and_image_render():
         assert pdf_fetches == 1
 
         # Text/JSON attachment returns bounded text content.
-        js = await site.attachment("BI-DEMO", "B232", ROOT + "news.json", 1, None, 0, context())
+        js = await site.attachment(
+            "BI-DEMO", "B232", ROOT + "news.json", 1, None, 0, context()
+        )
         assert '"exam on monday"' in js["text"] and js["next_offset"] is None
 
         # Binary non-PDF attachment returns metadata only (no text key).
-        zp = await site.attachment("BI-DEMO", "B232", ROOT + "archive.zip", 1, None, 0, context())
+        zp = await site.attachment(
+            "BI-DEMO", "B232", ROOT + "archive.zip", 1, None, 0, context()
+        )
         assert "text" not in zp and zp["media_type"] == "application/zip"
 
         # Out-of-range page for image render fails cleanly.
@@ -782,3 +929,66 @@ async def test_no_playwright_and_optional_browser_fallback(monkeypatch):
     await auth2.sign_in(context(), 0)
     fallback.assert_awaited_once_with("alice", "secret")
     assert auth2.token == "browser-tok" and auth2.refresh_token == "browser-ref"
+
+
+@pytest.mark.asyncio
+async def test_search_limits_identity_and_pagination(monkeypatch):
+    import time
+
+    from fit_courses import attachment_search as search
+
+    portal = SimpleNamespace(auth=SimpleNamespace(generation=0), retry_at=0)
+    site = Materials(portal)
+    site.home = AsyncMock(return_value=ROOT)
+    site.pages = AsyncMock(return_value={"complete": True})
+    rows = [
+        {
+            "url": ROOT + f"{i}.txt",
+            "title": "file",
+            "filename": f"{i}.txt",
+            "found_on": {},
+        }
+        for i in range(21)
+    ]
+    site.found_attachments[ROOT] = rows
+    index = search.AttachmentIndex(site)
+    entry = {
+        "pages": [{"text": "needle", "page": None, "label": None}],
+        "truncated": True,
+    }
+    index._extract = AsyncMock(return_value=entry)
+
+    async def run(cursor=0):
+        return await index.search("BI-DEMO", "B232", "needle", "", cursor, context())
+
+    first = await run()
+    assert first["files_truncated"] == 21 and not first["complete"]
+    assert first["next_cursor"] == 20
+    assert len((await run(20))["results"]) == 1
+    assert site.pages.await_args.kwargs["allow_sign_in"] is False
+    monkeypatch.setattr(search, "INDEX_BYTES", index.size // 2)
+    index.clear()
+    assert (await run())["cache_limited"]
+    assert 0 < index.size <= search.INDEX_BYTES
+    site.found_attachments[ROOT] = []
+    monkeypatch.setattr(
+        search, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 901)
+    )
+    await run()
+    assert index.size == 0 and not index.texts
+    monkeypatch.setattr(search, "time", time)
+    site.found_attachments[ROOT] = rows[:1]
+    portal.retry_at = time.monotonic() + 30
+    index._extract.side_effect = CoursesError("RATE_LIMITED: Retry later.")
+    result = await run()
+    assert result["rate_limited"] and result["retry_after_seconds"] > 0
+    assert result["files_pending"] == 1 and not result["complete"]
+
+    async def changed(*args):
+        portal.auth.generation += 1
+        return entry
+
+    index._extract.side_effect = changed
+    with pytest.raises(CoursesError, match="IDENTITY_CHANGED"):
+        await run()
+    assert not index.texts

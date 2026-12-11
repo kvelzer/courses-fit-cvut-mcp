@@ -526,12 +526,12 @@ class Materials:
         self.found_attachments[root] = list(attachments.values())
         return list(rows.values()), page_texts, not (partial or queue)
 
-    async def pages(self, code, snapshot, query, cursor, ctx):
+    async def pages(self, code, snapshot, query, cursor, ctx, *, allow_sign_in=True):
         root = await self.home(snapshot, code)
         self.sync_identity()
         cache = self.indexes.get(root)
         if not cache or time.monotonic() >= cache[0]:
-            first_page = await self.load(root, root, ctx)
+            first_page = await self.load(root, root, ctx, allow_sign_in=allow_sign_in)
             rows, page_texts, complete = await self.crawl(
                 root, first_page, ctx, seconds=8
             )
@@ -554,10 +554,7 @@ class Materials:
             row
             for row in self.found_attachments.get(root, [])
             if (needle in fold(row["title"]) or needle in fold(row["filename"]))
-            and (
-                not ext
-                or posixpath.splitext(row["filename"])[1].lower() == "." + ext
-            )
+            and (not ext or posixpath.splitext(row["filename"])[1].lower() == "." + ext)
         ]
         return {
             "source": root,
