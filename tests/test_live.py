@@ -19,6 +19,7 @@ async def test_installed_server(tmp_path):
     )
     env_file = os.getenv("FIT_COURSES_LIVE_ENV_FILE")
     args = ["--env-file", env_file] if env_file else []
+    args += ["--download-dir", str(tmp_path)]
     params = StdioServerParameters(command=command, args=args, cwd=tmp_path)
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
@@ -28,6 +29,7 @@ async def test_installed_server(tmp_path):
             "find_courses",
             "list_pages",
             "list_attachments",
+            "download_attachment",
             "search_attachments",
             "search_course_content",
             "read_page",
@@ -76,6 +78,11 @@ async def test_installed_server(tmp_path):
         assert pdf_url in {row["url"] for row in szz_pdfs["results"]}
         listed = await call("get_attachment", code="SZZ", url=pdf_url)
         assert listed["pages"]
+        saved = await call("download_attachment", code="SZZ", url=pdf_url)
+        path = Path(saved["path"])
+        assert path.parent == tmp_path.resolve() and path.read_bytes().startswith(
+            b"%PDF-"
+        )
         search = await call(
             "search_attachments", code="SZZ", query="zkouška", extension="pdf"
         )

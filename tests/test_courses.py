@@ -9,6 +9,7 @@ from pypdf import PdfWriter
 
 from fit_courses import auth as auth_module
 from fit_courses.auth import IDP, ORIGIN, Authentication, CoursesError
+from fit_courses.downloads import Downloads, download
 from fit_courses.http import Document, Portal, within
 from fit_courses.materials import Materials, extract_heading_section, parse
 from fit_courses.pdf import extract
@@ -360,6 +361,124 @@ async def test_search_pagination_reuses_crawl_cache():
         assert calls == 1
 
 
+async def make_download_site(content):
+    def respond(request):
+        if request.url.path.endswith("/task%201.zip") or request.url.path.endswith(
+            "/task 1.zip"
+        ):
+            return httpx.Response(
+                200, headers={"Content-Type": "application/zip"}, content=content
+            )
+        return httpx.Response(404)
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    portal.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    site = Materials(portal)
+    site.home = AsyncMock(return_value=ROOT)
+    url = ROOT + "task%201.zip"
+    site.refs[ROOT] = {url: "attachment"}
+    return site, url
+
+
+@pytest.mark.asyncio
+async def test_download_asks_once_per_folder_and_stays_inside(tmp_path):
+    site, url = await make_download_site(b"PK\x03\x04zip")
+    downloads = Downloads()
+    ctx = context()
+    args = (site, downloads, "BI-DEMO", "B232", url)
+    try:
+        saved = await download(*args, str(tmp_path), "", False, ctx)
+        assert saved["filename"] == "task 1.zip" and saved["overwritten"] is False
+        assert (tmp_path / "task 1.zip").read_bytes() == b"PK\x03\x04zip"
+        # The same folder and its subfolders do not ask again.
+        await download(*args, str(tmp_path / "sub" / "deep"), "copy.zip", False, ctx)
+        assert (tmp_path / "sub" / "deep" / "copy.zip").exists()
+        ctx.elicit.assert_awaited_once()
+        assert str(tmp_path) in ctx.elicit.await_args.args[0]
+
+        with pytest.raises(CoursesError, match="FILE_EXISTS"):
+            await download(*args, str(tmp_path), "", False, ctx)
+        assert (await download(*args, str(tmp_path), "", True, ctx))["overwritten"]
+        for bad in ("../escape.zip", "a/b.zip", "..", "a\\b.zip"):
+            with pytest.raises(CoursesError, match="INVALID_FILENAME"):
+                await download(*args, str(tmp_path), bad, False, ctx)
+        (tmp_path / "link.zip").symlink_to(tmp_path.parent / "elsewhere.zip")
+        with pytest.raises(CoursesError, match="INVALID_FILENAME"):
+            await download(*args, str(tmp_path), "link.zip", True, ctx)
+        assert not (tmp_path.parent / "elsewhere.zip").exists()
+        with pytest.raises(CoursesError, match="INVALID_DIRECTORY"):
+            await download(*args, "relative/folder", "", False, ctx)
+
+        # A symlinked subfolder resolving outside the approved folder asks again.
+        outside = tmp_path.parent / (tmp_path.name + "-outside")
+        (tmp_path / "jump").symlink_to(outside, target_is_directory=True)
+        declining = context("decline")
+        for _ in range(2):
+            with pytest.raises(CoursesError, match="DOWNLOAD_DECLINED"):
+                await download(*args, str(tmp_path / "jump"), "", False, declining)
+        declining.elicit.assert_awaited_once()
+        assert not outside.exists()
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "jump",
+            "link.zip",
+            "sub",
+            "task 1.zip",
+        ]
+    finally:
+        await site.portal.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_download_preapproved_folder_and_clients_without_prompts(tmp_path):
+    site, url = await make_download_site(b"data")
+    no_prompts = SimpleNamespace(
+        session=SimpleNamespace(
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(elicitation=None)
+            )
+        )
+    )
+    try:
+        with pytest.raises(CoursesError, match="DOWNLOAD_NOT_APPROVED"):
+            await download(
+                site,
+                Downloads(),
+                "BI-DEMO",
+                "B232",
+                url,
+                str(tmp_path),
+                "",
+                False,
+                no_prompts,
+            )
+        with pytest.raises(CoursesError, match="DOWNLOAD_DIR_REQUIRED"):
+            await download(
+                site, Downloads(), "BI-DEMO", "B232", url, "", "", False, no_prompts
+            )
+        preapproved = Downloads(str(tmp_path))
+        saved = await download(
+            site, preapproved, "BI-DEMO", "B232", url, "", "", False, no_prompts
+        )
+        assert saved["path"] == str(tmp_path.resolve() / "task 1.zip")
+        with pytest.raises(CoursesError, match="UNKNOWN_REFERENCE"):
+            await download(
+                site,
+                preapproved,
+                "BI-DEMO",
+                "B232",
+                ROOT + "other.zip",
+                "",
+                "",
+                False,
+                no_prompts,
+            )
+        with pytest.raises(CoursesError):
+            Downloads("relative")
+    finally:
+        await site.portal.client.aclose()
+
+
 @pytest.mark.asyncio
 async def test_list_attachments_from_crawled_pages():
     pages = {
@@ -641,6 +760,9 @@ async def test_server_exposes_read_only_tool_annotations():
     assert "get_attachment_image" in by_name
     for tool in tools:
         assert tool.annotations is not None
+        if tool.name == "download_attachment":
+            assert tool.annotations.readOnlyHint is False
+            continue
         assert tool.annotations.readOnlyHint is True
         assert tool.annotations.destructiveHint is False
 
@@ -992,3 +1114,73 @@ async def test_search_limits_identity_and_pagination(monkeypatch):
     with pytest.raises(CoursesError, match="IDENTITY_CHANGED"):
         await run()
     assert not index.texts
+
+
+@pytest.mark.asyncio
+async def test_download_atomic_publish_and_private_unicode_file(tmp_path, monkeypatch):
+    import os
+
+    folder = tmp_path.resolve()
+    downloads = Downloads(str(folder))
+    name = "ě" * 120 + ".pdf"
+    target = folder / name
+    original = os.link
+
+    def concurrent_create(*args, **kwargs):
+        target.write_bytes(b"other writer")
+        original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", concurrent_create)
+        with pytest.raises(FileExistsError):
+            downloads.write(folder, name, b"download", False)
+    assert target.read_bytes() == b"other writer"
+    assert list(folder.iterdir()) == [target]
+    target.unlink()
+    downloads.write(folder, name, b"download", False)
+    assert target.stat().st_mode & 0o077 == 0
+    assert target.read_bytes() == b"download"
+
+
+def test_download_rechecks_folder_before_creation(tmp_path):
+    base = tmp_path.resolve()
+    approved = base / "approved"
+    approved.mkdir()
+    downloads = Downloads(str(approved))
+    folder = downloads.folder(str(approved / "sub" / "new"))
+    outside = base / "outside"
+    outside.mkdir()
+    (approved / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        downloads.write(folder, "file", b"content", False)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_download_overwrite_needs_separate_approval(tmp_path):
+    site, url = await make_download_site(b"replacement")
+    target = tmp_path / "existing.zip"
+    target.write_bytes(b"original")
+    args = (
+        site,
+        Downloads(str(tmp_path)),
+        "BI-DEMO",
+        "B232",
+        url,
+        "",
+        target.name,
+        True,
+    )
+    try:
+        with pytest.raises(CoursesError, match="OVERWRITE_DECLINED"):
+            await download(*args, context("decline"))
+        with pytest.raises(CoursesError, match="OVERWRITE_NOT_APPROVED"):
+            await download(*args, None)
+        assert target.read_bytes() == b"original"
+        ctx = context()
+        for _ in range(2):
+            assert (await download(*args, ctx))["overwritten"]
+        assert ctx.elicit.await_count == 2
+        assert target.read_bytes() == b"replacement"
+    finally:
+        await site.portal.client.aclose()

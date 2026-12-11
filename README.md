@@ -67,7 +67,12 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 | `read_page` | Start with the course code, then follow a returned page URL in the same session and snapshot. Supply a heading or text offset for long pages. |
 | `get_attachment` | Supply the course code and a discovered attachment URL. Extracts bounded text for PDFs (up to 30 pages / 16k chars per call, with `image_count`) and text/code/JSON files, or returns metadata for binary files. Continue with `next_page` and `next_offset`. |
 | `get_attachment_image` | Render a single page of a discovered PDF attachment as a JPEG image for visual inspection of diagrams, scans, or formulas (requires `pdftoppm` from `poppler-utils`). |
+| `download_attachment` | Save a discovered attachment (PDF, archive, code…) as a file in an absolute `directory`. The client asks you once per session to approve each folder (its subfolders included). Replacing a file requires `overwrite=true` and a separate confirmation every time. |
 | `auth_status` | Inspect configured mode, last authentication outcome and renewal permission. `untested` is normal until a protected read. |
+
+### Save files
+
+`download_attachment` is the only tool that writes. Clients with MCP form elicitation (such as Claude Code) ask before the first save into a folder, and the approval lasts until the server restarts; a decline also lasts for the session. For clients without prompts, or to skip the question, append `--download-dir /absolute/folder` after the executable when registering the server: that folder is pre-approved and becomes the default when no `directory` is given. Choose a dedicated download folder. Approval applies to the resolved path and its subfolders. Files are created with private permissions. Publishing new files requires filesystem hard-link support. Clients without form prompts must choose a new filename if the destination exists.
 
 External sites are returned as links. PDF text extraction uses a bounded worker and reports both `has_text` and `image_count`; use `get_attachment_image` when a slide or page relies on diagrams or scans. Course content search scans up to 100 HTML pages with a 20-second crawl budget after loading the homepage and reuses cached page text within the session. If `complete` is false, the result covers only the pages the crawl could read. To sign in for a protected subpage, open it directly with `read_page` and retry the search.
 
