@@ -430,6 +430,27 @@ async def test_download_asks_once_per_folder_and_stays_inside(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_download_allows_larger_files_than_reading_tools(tmp_path, monkeypatch):
+    monkeypatch.setattr("fit_courses.materials.MAX_FILE", 4)
+    monkeypatch.setattr("fit_courses.materials.MAX_DOWNLOAD", 8)
+    site, url = await make_download_site(b"123456")
+    args = (site, Downloads(tmp_path), "BI-DEMO", "B232", url, "")
+    try:
+        saved = await download(*args, "", False, context())
+        assert saved["bytes"] == 6
+        assert (tmp_path / "task 1.zip").read_bytes() == b"123456"
+        # The saved file is not cached, so the reading limit still applies.
+        with pytest.raises(CoursesError, match="TOO_LARGE"):
+            await site._fetch_attachment_doc(ROOT, url, context(), force_full=True)
+        monkeypatch.setattr("fit_courses.materials.MAX_DOWNLOAD", 5)
+        with pytest.raises(CoursesError, match="TOO_LARGE"):
+            await download(*args, "big.zip", False, context())
+        assert not (tmp_path / "big.zip").exists()
+    finally:
+        await site.portal.client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_download_preapproved_folder_and_clients_without_prompts(tmp_path):
     site, url = await make_download_site(b"data")
     no_prompts = SimpleNamespace(

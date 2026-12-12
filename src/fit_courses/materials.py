@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 from markdownify import markdownify
 
 from .auth import ORIGIN, CoursesError, semesters
-from .http import MAX_FILE, local, within
+from .http import DOWNLOAD_SECONDS, MAX_DOWNLOAD, MAX_FILE, local, within
 from .pdf import MAX_PAGES_PER_CALL, apply_limits
 
 MAX_TEXT_FILE = 1 * 1024**2
@@ -678,6 +678,21 @@ class Materials:
             self.sync_identity()
             self._put_cached_attachment(root, target, doc)
             return doc
+        return doc
+
+    async def fetch_download(self, root, target, ctx):
+        """Fetch a file that is only saved to disk, so larger files are allowed."""
+        self.sync_identity()
+        cached = self._get_cached_attachment(root, target)
+        if cached is not None:
+            return cached
+        doc = await self.portal.fetch(
+            target, root, ctx, limit=MAX_DOWNLOAD, seconds=DOWNLOAD_SECONDS
+        )
+        self.sync_identity()
+        # Reading tools share this cache, so their smaller limit still applies.
+        if len(doc.content) <= MAX_FILE:
+            self._put_cached_attachment(root, target, doc)
         return doc
 
     async def attachment(self, code, snapshot, url, start, end, offset, ctx):
