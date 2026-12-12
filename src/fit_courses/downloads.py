@@ -189,7 +189,7 @@ async def download(
     if filename:
         filename = safe_filename(filename)
     await downloads.approve(folder, ctx)
-    doc = await materials._fetch_attachment_doc(root, target, ctx, force_full=True)
+    doc = await materials.fetch_download(root, target, ctx)
     name = filename or safe_filename(unquote(urlsplit(doc.url).path.rsplit("/", 1)[-1]))
     try:
         try:

@@ -10,7 +10,10 @@ import httpx
 
 from .auth import COOKIE, IDP, CoursesError
 
-MAX_FILE = 20 * 1024**2
+MAX_FILE = 20 * 1024**2  # files read into tool results (PDF text, page images)
+MAX_DOWNLOAD = 200 * 1024**2  # files only saved to disk
+FETCH_SECONDS = 40
+DOWNLOAD_SECONDS = 300
 
 
 def local(url):
@@ -76,8 +79,8 @@ class Portal:
         if remaining > 0:
             raise CoursesError(f"RATE_LIMITED: Retry in {remaining} seconds.")
 
-    async def _fetch(self, url, root, token, method, limit):
-        async with self.slots, asyncio.timeout(40):
+    async def _fetch(self, url, root, token, method, limit, seconds):
+        async with self.slots, asyncio.timeout(seconds):
             for _ in range(7):
                 self.check_cooldown()
                 if not within(url, root):
@@ -135,12 +138,12 @@ class Portal:
                     if method != "HEAD":
                         if size and size > limit:
                             raise CoursesError(
-                                "TOO_LARGE: The file exceeds the download limit."
+                                f"TOO_LARGE: The file exceeds the {limit / 1024**2:g} MB limit."
                             )
                         async for chunk in response.aiter_bytes(65536):
                             if len(data) + len(chunk) > limit:
                                 raise CoursesError(
-                                    "TOO_LARGE: The file exceeds the download limit."
+                                    f"TOO_LARGE: The file exceeds the {limit / 1024**2:g} MB limit."
                                 )
                             data.extend(chunk)
                         if (
@@ -164,6 +167,7 @@ class Portal:
         limit=4 * 1024**2,
         *,
         allow_sign_in=True,
+        seconds=FETCH_SECONDS,
     ):
         try:
             if self.auth.generation != self._generation:
@@ -173,21 +177,21 @@ class Portal:
             token = self.auth.token
             if url in self.protected_urls and token:
                 try:
-                    doc = await self._fetch(url, root, token, method, limit)
+                    doc = await self._fetch(url, root, token, method, limit, seconds)
                     self.auth.outcome = "verified"
                     return doc
                 except LoginNeeded:
                     pass
             else:
                 try:
-                    return await self._fetch(url, root, None, method, limit)
+                    return await self._fetch(url, root, None, method, limit, seconds)
                 except LoginNeeded:
                     self.protected_urls.add(url)
                     if ctx is None:
                         raise CoursesError("AUTH_REQUIRED: Expected public material.")
                 if token:
                     try:
-                        doc = await self._fetch(url, root, token, method, limit)
+                        doc = await self._fetch(url, root, token, method, limit, seconds)
                         self.auth.outcome = "verified"
                         return doc
                     except LoginNeeded:
@@ -198,7 +202,7 @@ class Portal:
             self._generation = self.auth.generation
             self.protected_urls.add(url)
             try:
-                doc = await self._fetch(url, root, self.auth.token, method, limit)
+                doc = await self._fetch(url, root, self.auth.token, method, limit, seconds)
                 self.auth.outcome = "verified"
                 return doc
             except LoginNeeded:
