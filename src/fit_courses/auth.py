@@ -1,17 +1,19 @@
 """HTTP-first FIT sign-in, semester discovery, optional Playwright fallback, and renewal consent."""
 
 import asyncio
-from http.cookies import SimpleCookie
 import os
 import re
 import shutil
 import sys
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-from bs4 import BeautifulSoup
 import httpx
+from bs4 import BeautifulSoup
 from pydantic import BaseModel
+
+from .token_store import TokenStoreError, valid_token
 
 ORIGIN = "https://courses.fit.cvut.cz"
 IDP = "https://auth.fit.cvut.cz"
@@ -266,7 +268,7 @@ async def _follow_auth_redirects(client, jar, method, url, *, data=None):
 async def http_login(username, password, *, client=None):
     if not username or not password:
         raise CoursesError(
-            "AUTH_REQUIRED: Configure COURSES_USERNAME and COURSES_PASSWORD, or COURSES_OAUTH_ACCESS_TOKEN."
+            "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
         )
     jar = {"courses.fit.cvut.cz": {}, "auth.fit.cvut.cz": {}}
     owns_client = client is None
@@ -378,13 +380,13 @@ async def browser_login(username, password):
     visible = display_available()
     if not username and not visible:
         raise CoursesError(
-            "INTERACTION_REQUIRED: Set COURSES_OAUTH_ACCESS_TOKEN or COURSES_USERNAME/COURSES_PASSWORD locally and restart the server."
+            "INTERACTION_REQUIRED: No display is available for browser sign-in. Run 'fit-courses-mcp login' in a terminal."
         )
     async_playwright, BrowserError = _load_playwright()
     if async_playwright is None:
         raise CoursesError(
             "INTERACTION_REQUIRED: Interactive browser sign-in requires optional Playwright support "
-            "(install '.[browser]' and run 'playwright install chromium'), or supply COURSES_OAUTH_ACCESS_TOKEN."
+            "(install '.[browser]' and run 'playwright install chromium'), or run 'fit-courses-mcp login' in a terminal."
         )
     try:
         async with async_playwright() as driver:
@@ -457,7 +459,7 @@ async def ask_renewal(ctx):
         if async_playwright is None:
             raise CoursesError(
                 "INTERACTION_REQUIRED: Your MCP client does not support renewal prompts and optional browser support is not installed. "
-                "Replace COURSES_OAUTH_ACCESS_TOKEN and restart, or install '.[browser]' and run 'playwright install chromium'."
+                "Run 'fit-courses-mcp login' (or update your secondary configuration), or install '.[browser]' and run 'playwright install chromium'."
             )
         try:
             async with async_playwright() as driver:
@@ -478,7 +480,7 @@ async def ask_renewal(ctx):
         except BrowserError:
             return False
     raise CoursesError(
-        "INTERACTION_REQUIRED: Replace COURSES_OAUTH_ACCESS_TOKEN in your private configuration and restart."
+        "INTERACTION_REQUIRED: Run 'fit-courses-mcp login' in a terminal (or update your secondary configuration and restart)."
     )
 
 
@@ -489,31 +491,124 @@ def _unpack_tokens(result):
 
 
 class Authentication:
-    def __init__(self, config):
-        self.username = config.get("COURSES_USERNAME")
-        self.password = config.get("COURSES_PASSWORD")
-        self.token = config.get("COURSES_OAUTH_ACCESS_TOKEN")
+    def __init__(self, config, *, token_store=None):
+        self.username = config.get("COURSES_USERNAME") or None
+        self.password = config.get("COURSES_PASSWORD") or None
+        self.token = config.get("COURSES_OAUTH_ACCESS_TOKEN") or None
         self.refresh_token = None
+        self.token_store = token_store
+        self._explicit_config = bool(self.token or self.username or self.password)
+        self._loaded_pair = None
         if bool(self.username) != bool(self.password):
             raise CoursesError(
                 "Set both COURSES_USERNAME and COURSES_PASSWORD or leave both blank."
             )
-        if self.token and (
-            not re.fullmatch(r"[!-~]+", self.token) or ";" in self.token
-        ):
+        if self.token and not valid_token(self.token):
             raise CoursesError("Invalid access cookie format. Supply only its value.")
-        self.source = (
-            "cookie" if self.token else "password" if self.username else "anonymous"
-        )
+        if self.token:
+            self.source = "cookie"
+        elif self.username:
+            self.source = "password"
+        else:
+            stored = self.token_store.load() if self.token_store is not None else None
+            if stored is not None:
+                self.token = stored.access_token
+                self.refresh_token = stored.refresh_token
+                self.source = stored.backend
+                self._loaded_pair = (stored.access_token, stored.refresh_token)
+            else:
+                self.source = "anonymous"
         self.outcome = "untested"
         self.approval = "unasked"
         self.lock = asyncio.Lock()
         self.generation = 0
 
+    async def _persist_tokens(self, access_token, refresh_token):
+        if self.token_store is None or self._explicit_config:
+            return
+        force_file = self.source == "token_file"
+        try:
+            backend = await asyncio.to_thread(
+                self.token_store.save,
+                access_token,
+                refresh_token,
+                force_file=force_file,
+            )
+            self.source = backend
+            self._loaded_pair = (access_token, refresh_token)
+        except TokenStoreError:
+            pass
+
+    async def _reload_stored_tokens(self):
+        if self.token_store is None or self._explicit_config:
+            return False
+        stored = await asyncio.to_thread(self.token_store.load)
+        if stored is None:
+            return False
+        pair = (stored.access_token, stored.refresh_token)
+        if pair == self._loaded_pair:
+            return False
+        self.token = stored.access_token
+        self.refresh_token = stored.refresh_token
+        self.source = stored.backend
+        self._loaded_pair = pair
+        self.outcome = "signed_in"
+        self.generation += 1
+        return True
+
     async def sign_in(self, ctx, generation, *, target_url=None):
         async with self.lock:
             if generation != self.generation:
                 return
+            if not self._explicit_config:
+                if await self._reload_stored_tokens():
+                    return
+                if self.outcome == "login_failed":
+                    raise CoursesError(
+                        "AUTH_FAILED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+                    )
+                if self.refresh_token and target_url:
+                    refreshed, next_refresh = await http_refresh(
+                        self.refresh_token, target_url
+                    )
+                    if refreshed:
+                        self.token = refreshed
+                        self.refresh_token = next_refresh
+                        await self._persist_tokens(refreshed, next_refresh)
+                        self.outcome = "signed_in"
+                        self.generation += 1
+                        return
+                    self.refresh_token = None
+                if not self.token and not self.generation:
+                    raise CoursesError(
+                        "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
+                    )
+                self.outcome = "cookie_rejected"
+                async_playwright, _ = _load_playwright()
+                if not (display_available() and async_playwright is not None):
+                    raise CoursesError(
+                        "AUTH_REQUIRED: Your saved FIT Courses session expired. "
+                        "Run 'fit-courses-mcp login' in a terminal, then retry."
+                    )
+                if self.approval == "unasked":
+                    self.approval = "granted" if await ask_renewal(ctx) else "declined"
+                if self.approval != "granted":
+                    raise CoursesError(
+                        "RENEWAL_DECLINED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+                    )
+                try:
+                    tokens = await browser_login(None, None)
+                except CoursesError:
+                    self.outcome = "login_failed"
+                    raise
+                access_token, refresh_token = _unpack_tokens(tokens)
+                self.token = access_token
+                self.refresh_token = refresh_token
+                await self._persist_tokens(access_token, refresh_token)
+                self.outcome = "signed_in"
+                self.generation += 1
+                return
+
             if self.outcome == "login_failed":
                 raise CoursesError(
                     "AUTH_FAILED: Update the configuration and restart to retry sign-in."
@@ -539,7 +634,7 @@ class Authentication:
                     self.refresh_token = None
             elif not self.username:
                 raise CoursesError(
-                    "AUTH_REQUIRED: Configure a Courses cookie or FIT credentials."
+                    "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
                 )
             try:
                 if self.username:
@@ -558,7 +653,7 @@ class Authentication:
                             )
                             raise CoursesError(
                                 f"{prefix}{detail} Install optional '.[browser]' support (and run 'playwright install chromium') "
-                                "or supply COURSES_OAUTH_ACCESS_TOKEN."
+                                "or run 'fit-courses-mcp login' in a terminal."
                             ) from None
                 else:
                     tokens = await browser_login(None, None)

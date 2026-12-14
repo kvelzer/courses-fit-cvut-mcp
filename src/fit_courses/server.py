@@ -1,6 +1,7 @@
 """Local MCP entry point. One stdio connection owns one Courses session."""
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -13,11 +14,13 @@ from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 from typing_extensions import TypedDict
 
+from . import cli
 from .attachment_search import AttachmentIndex
 from .auth import Authentication, CoursesError
 from .downloads import Downloads, download
 from .http import Portal
 from .materials import Materials
+from .token_store import TokenStore
 
 READ_ONLY_REMOTE = ToolAnnotations(
     readOnlyHint=True,
@@ -185,8 +188,8 @@ class AuthStatus(TypedDict):
     renewal_approval: str
 
 
-def create_server(config):
-    auth = Authentication(config)
+def create_server(config, *, token_store=None):
+    auth = Authentication(config, token_store=token_store)
     portal = Portal(auth)
     materials = Materials(portal)
     attachment_index = AttachmentIndex(materials)
@@ -350,19 +353,72 @@ def create_server(config):
     return server
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="FIT Courses read-only stdio MCP server"
+        prog="fit-courses-mcp",
+        description="FIT Courses read-only stdio MCP server",
     )
     parser.add_argument(
-        "--env-file", type=Path, help="absolute path to a private dotenv file"
+        "--env-file",
+        type=Path,
+        help="absolute path to a private dotenv file (secondary override, not recommended)",
     )
     parser.add_argument(
         "--download-dir",
         type=Path,
         help="absolute folder that download_attachment may write to without asking",
     )
-    args = parser.parse_args()
+    subparsers = parser.add_subparsers(dest="command")
+
+    login_parser = subparsers.add_parser(
+        "login",
+        help="sign in to FIT Courses and save session tokens (recommended)",
+    )
+    login_parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="sign in through an interactive browser window (requires optional '.[browser]' extra)",
+    )
+    login_parser.add_argument(
+        "--file",
+        action="store_true",
+        help="save session tokens in the private 0600 token file instead of the OS keyring",
+    )
+    login_parser.add_argument(
+        "--username",
+        help="FIT username (password is always prompted interactively and never stored)",
+    )
+
+    subparsers.add_parser(
+        "logout",
+        help="clear saved FIT Courses session tokens",
+    )
+    subparsers.add_parser(
+        "status",
+        help="show saved FIT Courses session status",
+    )
+
+    args = parser.parse_args(argv)
+    if args.command is not None:
+        if args.env_file or args.download_dir:
+            parser.error(
+                "--env-file and --download-dir apply only when running the MCP server"
+            )
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        if args.command == "login":
+            code = asyncio.run(
+                cli.run_login(
+                    browser=args.browser,
+                    force_file=args.file,
+                    username=args.username,
+                )
+            )
+        elif args.command == "logout":
+            code = cli.run_logout()
+        else:
+            code = cli.run_status()
+        raise SystemExit(code)
+
     config = {}
     if args.env_file:
         if not args.env_file.is_absolute() or not args.env_file.is_file():
@@ -375,6 +431,6 @@ def main():
         config["COURSES_DOWNLOAD_DIR"] = str(args.download_dir)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
-        create_server(config).run()
+        create_server(config, token_store=TokenStore()).run()
     except CoursesError as error:
         parser.error(str(error))

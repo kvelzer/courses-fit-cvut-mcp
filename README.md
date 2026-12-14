@@ -11,9 +11,9 @@ python3 -m venv .venv
 .venv/bin/python -m pip install .
 ```
 
-Normal operation — catalogue search, semester discovery, course reading, PDF/text inspection, and FIT sign-in with `COURSES_USERNAME`/`COURSES_PASSWORD` or `COURSES_OAUTH_ACCESS_TOKEN` — runs over pure HTTP without a browser.
+Normal operation — catalogue search, semester discovery, course reading, PDF/text inspection, and FIT sign-in via `fit-courses-mcp login` — runs over pure HTTP without a browser.
 
-Optional browser support (Playwright + Chromium) is only needed for interactive sign-in without stored credentials (or if FIT requires an interactive MFA step) or for a local confirmation dialog in MCP clients that do not support form elicitation:
+Optional browser support (Playwright + Chromium) is only needed for browser-based sign-in (`fit-courses-mcp login --browser` or if FIT requires an interactive MFA step) or for a local confirmation dialog in MCP clients that do not support form elicitation:
 
 ```sh
 .venv/bin/python -m pip install '.[browser]'
@@ -43,14 +43,29 @@ Codex 0.169.0, Claude Code 2.1.295, OpenCode 2.3.0 and Antigravity CLI 1.5.9 eac
 
 Your MCP client receives page text, search snippets, and PDF extracts. Depending on your client and model settings, retrieved content may be sent to a hosted AI provider and retained in conversation history. Before reading protected materials, check whether the course rules and your provider's data settings allow that use. [CTU guidelines for AI in study and teaching](https://www.cvut.cz/sites/default/files/content/d1dc93cd-5894-4521-b799-c7e715d3c59e/en/20240220-methodical-guideline-no-52023-rev2.pdf)
 
-Use an existing private `.env` or copy [.env.example](.env.example) into a new one. Set permissions with `chmod 600 .env`. To load the file, append `--env-file "$PWD/.env"` after the executable in your client setup command above, or add `["--env-file", "/absolute/path/to/.env"]` as the server arguments in your client configuration. Reopen the client session after updating the registration.
+Sign in once from your terminal (recommended):
 
-| Mode | What goes in the file |
-|---|---|
-| Cookie | Sign in to Courses in your browser. In developer tools, select cookies for `https://courses.fit.cvut.cz` and copy just the value of `oauth_access_token` into `COURSES_OAUTH_ACCESS_TOKEN`. This lets the server use your Courses session while you enter your university password only in the browser. |
-| Password | Set `COURSES_USERNAME` and `COURSES_PASSWORD` to let the server sign in through the official FIT login page on the first protected read. This stores your university password as plaintext in your private local file. |
+```sh
+.venv/bin/fit-courses-mcp login
+```
 
-When both are present, the server tries the cookie first. When FIT rejects it, the server asks for permission to sign in again. Approval lasts for this MCP connection. It uses an in-memory refresh token or saved credentials over HTTP if available, or opens FIT login in a separate browser window when optional `.[browser]` support and a display are available. A decline lasts until the client restarts the server. Clients with MCP form elicitation show their own consent prompt. When `.[browser]` is installed on a desktop session, the fallback opens a local browser confirmation window; otherwise, replace the cookie in the private file and restart. Renewed tokens live only in process memory. Environment variables override the file. Use the local configuration file or browser for all secret values.
+This prompts for your FIT username and password over pure HTTP, exchanges them through the official FIT sign-in flow for Courses-scoped OAuth tokens (`oauth_access_token` and `oauth_refresh_token`), and discards your password immediately. Only the Courses tokens are saved — in your OS keyring by default, or in a private `0600` file (`~/.config/fit-courses-mcp/tokens.json`, or `$XDG_CONFIG_HOME/fit-courses-mcp/tokens.json`) on headless systems without a keyring.
+
+- No `--env-file` is needed when registering the server with your MCP client.
+- When the short-lived access token expires, the server silently refreshes and rotates it over pure HTTP using the stored refresh token.
+- If the saved session expires or you sign in after starting your MCP client, run `fit-courses-mcp login` in a terminal and retry — no client restart is required.
+- Use `.venv/bin/fit-courses-mcp login --browser` to sign in through a browser window (needed for interactive MFA or if you prefer entering your password only on FIT's page; requires `.[browser]`), `--file` to store tokens in the private `0600` file instead of the OS keyring, `.venv/bin/fit-courses-mcp status` to check your saved session, and `.venv/bin/fit-courses-mcp logout` to clear stored tokens.
+
+### Secondary options (not recommended)
+
+For backward compatibility, isolated overrides, or automated tests, the server still accepts `--env-file /absolute/path/to/.env` or `COURSES_*` environment variables (which override a saved session for that process without modifying it). These modes are **not recommended** for regular use:
+
+| Mode | Configuration | Why it is not recommended |
+|---|---|---|
+| Cookie | Copy `oauth_access_token` from browser DevTools on `https://courses.fit.cvut.cz` into `COURSES_OAUTH_ACCESS_TOKEN`. | Requires manual DevTools copy-paste and expires frequently without persistent refresh tokens. |
+| Password | Set `COURSES_USERNAME` and `COURSES_PASSWORD` in a private `chmod 600` `.env` file. | Stores your full CTU SSO password in plaintext on disk. |
+
+When using a secondary mode, renewed tokens live only in process memory and require per-session renewal confirmation (via MCP form elicitation or optional `.[browser]` confirmation dialog). Use the CLI login, local configuration file, or sign-in browser for all secret values — never paste secrets into chat.
 
 ## Use the tools
 
