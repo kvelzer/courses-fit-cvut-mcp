@@ -220,7 +220,9 @@ async def test_stored_session_picks_up_external_login_without_restart(
     assert auth.generation == 1
 
     # Later refresh failure without Playwright instructs user to run login.
-    monkeypatch.setattr(auth_module, "http_refresh", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(
+        auth_module, "http_refresh", AsyncMock(return_value=(None, None))
+    )
     with pytest.raises(CoursesError, match="fit-courses-mcp login"):
         await auth.sign_in(elicit_context(), 1, target_url=ROOT + "index.html")
     assert auth.outcome == "cookie_rejected"

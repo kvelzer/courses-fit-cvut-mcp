@@ -20,7 +20,17 @@ async def test_installed_server(tmp_path):
     env_file = os.getenv("FIT_COURSES_LIVE_ENV_FILE")
     args = ["--env-file", env_file] if env_file else []
     args += ["--download-dir", str(tmp_path)]
-    params = StdioServerParameters(command=command, args=args, cwd=tmp_path)
+    # Never pick up the developer's saved session. Only the optional, explicit
+    # environment file may authenticate the protected part of this test.
+    params = StdioServerParameters(
+        command=command,
+        args=args,
+        cwd=tmp_path,
+        env={
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+        },
+    )
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
         tools = await session.list_tools()

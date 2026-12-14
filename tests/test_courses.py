@@ -47,7 +47,7 @@ def test_parse_navigation_and_fallback():
 
 @pytest.mark.asyncio
 async def test_catalogue_metadata_and_reference_provenance():
-    site = Materials(None)
+    site = Materials(SimpleNamespace(auth=Authentication({})))
     site.catalogue = AsyncMock(
         return_value={
             "courses": {
@@ -1080,10 +1080,9 @@ async def test_search_limits_identity_and_pagination(monkeypatch):
 
     from fit_courses import attachment_search as search
 
-    portal = SimpleNamespace(auth=SimpleNamespace(generation=0), retry_at=0)
+    portal = SimpleNamespace(auth=Authentication({}), retry_at=0)
     site = Materials(portal)
     site.home = AsyncMock(return_value=ROOT)
-    site.pages = AsyncMock(return_value={"complete": True})
     rows = [
         {
             "url": ROOT + f"{i}.txt",
@@ -1093,7 +1092,7 @@ async def test_search_limits_identity_and_pagination(monkeypatch):
         }
         for i in range(21)
     ]
-    site.found_attachments[ROOT] = rows
+    site.course_index = AsyncMock(return_value=([], rows, True))
     index = search.AttachmentIndex(site)
     entry = {
         "pages": [{"text": "needle", "page": None, "label": None}],
@@ -1108,19 +1107,19 @@ async def test_search_limits_identity_and_pagination(monkeypatch):
     assert first["files_truncated"] == 21 and not first["complete"]
     assert first["next_cursor"] == 20
     assert len((await run(20))["results"]) == 1
-    assert site.pages.await_args.kwargs["allow_sign_in"] is False
+    assert site.course_index.await_args.kwargs["allow_sign_in"] is False
     monkeypatch.setattr(search, "INDEX_BYTES", index.size // 2)
     index.clear()
     assert (await run())["cache_limited"]
     assert 0 < index.size <= search.INDEX_BYTES
-    site.found_attachments[ROOT] = []
+    site.course_index.return_value = ([], [], True)
     monkeypatch.setattr(
         search, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 901)
     )
     await run()
     assert index.size == 0 and not index.texts
     monkeypatch.setattr(search, "time", time)
-    site.found_attachments[ROOT] = rows[:1]
+    site.course_index.return_value = ([], rows[:1], True)
     portal.retry_at = time.monotonic() + 30
     index._extract.side_effect = CoursesError("RATE_LIMITED: Retry later.")
     result = await run()

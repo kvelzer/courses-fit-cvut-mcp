@@ -1,10 +1,12 @@
 import asyncio
 import json
 import mimetypes
+import os
 import posixpath
 import re
 import shutil
 import sys
+import tempfile
 import time
 import unicodedata
 from collections import OrderedDict, deque
@@ -13,12 +15,14 @@ from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 
-from .auth import ORIGIN, CoursesError, semesters
+from .auth import ORIGIN, CoursesError, PartialSemesters, semesters
 from .http import DOWNLOAD_SECONDS, MAX_DOWNLOAD, MAX_FILE, local, within
 from .pdf import MAX_PAGES_PER_CALL, apply_limits
 
 MAX_TEXT_FILE = 1 * 1024**2
 MAX_ATTACHMENT_CACHE = 32 * 1024**2
+MAX_HTML_CACHE = 32 * 1024**2
+MAX_REFERENCE_ROOTS = 128
 MAX_RENDER_BYTES = 5 * 1024**2
 
 PORTAL_SITES = {
@@ -181,6 +185,43 @@ def extract_heading_section(text, heading):
     return "".join(lines[start_idx:end_idx]).rstrip()
 
 
+def heading_section(main, heading):
+    """Slice the DOM at heading boundaries before Markdown escaping or styling."""
+    headings = main.find_all(re.compile(r"^h[1-6]$"))
+    node = next((h for h in headings if h.get("id") == heading), None)
+    if node is None:
+        node = next(
+            (h for h in headings if fold(h.get_text(" ", strip=True)) == fold(heading)),
+            None,
+        )
+    if node is None:
+        raise CoursesError(
+            "UNKNOWN_HEADING: Read the page without a fragment to see available headings."
+        )
+    level = int(node.name[1])
+    end = next(
+        (
+            h
+            for h in node.find_all_next(re.compile(r"^h[1-6]$"))
+            if int(h.name[1]) <= level and main in h.parents
+        ),
+        None,
+    )
+    current = node
+    while current is not main:
+        for sibling in list(current.previous_siblings):
+            sibling.extract()
+        current = current.parent
+    if end is not None:
+        current = end
+        while current is not main:
+            for sibling in list(current.next_siblings):
+                sibling.extract()
+            current = current.parent
+        end.extract()
+    return main
+
+
 def link_kind(url, root):
     if not within(url, root):
         return "link"
@@ -279,19 +320,19 @@ class Materials:
         self.portal = portal
         self.catalogues = {}
         self.archives = None
-        self.refs = {}
+        self.refs = OrderedDict()
+        self.html_sizes = OrderedDict()
         self.indexes = {}
         self.page_cache = {}
-        self.found_attachments = {}
         self.attachments = OrderedDict()
         self.attachments_bytes = 0
         self.generation = 0
 
     def clear_session_caches(self):
         self.refs.clear()
+        self.html_sizes.clear()
         self.indexes.clear()
         self.page_cache.clear()
-        self.found_attachments.clear()
         self.attachments.clear()
         self.attachments_bytes = 0
 
@@ -299,6 +340,63 @@ class Materials:
         if self.portal.auth.generation != self.generation:
             self.clear_session_caches()
             self.generation = self.portal.auth.generation
+
+    async def check_session(self, generation=None):
+        await self.portal.auth.sync_store()
+        self.sync_identity()
+        if generation is not None and generation != self.generation:
+            raise CoursesError("IDENTITY_CHANGED: Retry after session change.")
+
+    def _drop_pages(self, root):
+        for cache in (
+            self.indexes,
+            self.page_cache,
+            self.html_sizes,
+        ):
+            cache.pop(root, None)
+
+    def _references(self, root):
+        refs = self.refs.setdefault(root, {})
+        self.refs.move_to_end(root)
+        while len(self.refs) > MAX_REFERENCE_ROOTS:
+            oldest, _ = self.refs.popitem(last=False)
+            self._drop_pages(oldest)
+        return refs
+
+    def _cache_crawl(
+        self, root, rows, files, texts, complete, *, include_partial=False
+    ):
+        now = time.monotonic()
+        for key, (expires, *_) in list(self.indexes.items()):
+            if now >= expires and key != root:
+                self._drop_pages(key)
+        expires = now + 120
+        retry = getattr(self.portal, "retry_at", 0)
+        if not complete and retry > now:
+            expires = min(expires, retry)
+        self.indexes[root] = (expires, rows, files, complete)
+        if complete or include_partial:
+            self.page_cache[root] = (expires, texts, complete)
+        else:
+            self.page_cache.pop(root, None)
+
+        # Estimate retained HTML data once per crawl. An oversized result can
+        # serve this call, but must be crawled again on the next one.
+        size = sum(
+            sys.getsizeof(text) + sys.getsizeof(title) + sys.getsizeof(url)
+            for title, url, text in texts
+        )
+        size += sum(
+            512 + sys.getsizeof(r["title"]) + sys.getsizeof(r["url"])
+            for r in rows + files
+        )
+        if size > MAX_HTML_CACHE:
+            self._drop_pages(root)
+            return
+        self.html_sizes[root] = size
+        self.html_sizes.move_to_end(root)
+        while sum(self.html_sizes.values()) > MAX_HTML_CACHE:
+            self._drop_pages(next(iter(self.html_sizes)))
 
     def _get_cached_attachment(self, root, target):
         key = (root, target)
@@ -324,6 +422,7 @@ class Materials:
         while self.attachments and self.attachments_bytes + size > MAX_ATTACHMENT_CACHE:
             _, (_, evicted) = self.attachments.popitem(last=False)
             self.attachments_bytes -= len(evicted.content)
+        self._references(root)[target] = "attachment"
         self.attachments[key] = (time.monotonic() + 300, doc)
         self.attachments_bytes += size
 
@@ -358,7 +457,9 @@ class Materials:
                 choices = await semesters(
                     data.get("semester"), client=self.portal.client
                 )
-                self.archives = time.monotonic() + 3600, choices
+                self.archives = time.monotonic() + 3600, choices, True
+            except PartialSemesters as exc:
+                self.archives = time.monotonic() + 30, exc.choices, False
             except CoursesError:
                 return {
                     "default": "all",
@@ -370,7 +471,7 @@ class Materials:
             "default": "all",
             "current_semester": data.get("semester"),
             "archives": self.archives[1],
-            "complete": True,
+            "complete": self.archives[2],
         }
 
     async def find(self, query, snapshot, active, language, cursor):
@@ -422,6 +523,7 @@ class Materials:
 
     async def home(self, snapshot, code):
         data = await self.catalogue(snapshot)
+        await self.check_session()
         if code not in data["courses"]:
             raise CoursesError(
                 "UNKNOWN_COURSE: Select an exact code from find_courses."
@@ -437,7 +539,7 @@ class Materials:
         doc = await self.portal.fetch(url, root, ctx, allow_sign_in=allow_sign_in)
         title, nav, links, main = parse(doc, root)
         self.sync_identity()
-        refs = self.refs.setdefault(root, {})
+        refs = self._references(root)
         refs[urldefrag(doc.url).url] = "page"
         for row in nav + links:
             if row["kind"] != "link":
@@ -445,6 +547,7 @@ class Materials:
         return title, nav, links, main, doc.url
 
     async def crawl(self, root, first_page, ctx, *, seconds):
+        generation = self.portal.auth.generation
         title, nav, links, main, source = first_page
         rows = {
             source: {
@@ -504,9 +607,13 @@ class Materials:
                 break
             except CoursesError as error:
                 partial = True
+                if str(error).startswith("IDENTITY_CHANGED:"):
+                    raise
                 if str(error).startswith("RATE_LIMITED:"):
                     break
                 continue
+            if self.portal.auth.generation != generation:
+                raise CoursesError("IDENTITY_CHANGED: Retry the crawl after sign-in.")
             if source in fetched:
                 rows.pop(url)
                 continue
@@ -523,42 +630,48 @@ class Materials:
             enqueue(nav, [])
             enqueue(links, row["breadcrumb"])
 
-        self.found_attachments[root] = list(attachments.values())
-        return list(rows.values()), page_texts, not (partial or queue)
+        await self.check_session(generation)
+        return (
+            list(rows.values()),
+            list(attachments.values()),
+            page_texts,
+            not (partial or queue),
+        )
 
-    async def pages(self, code, snapshot, query, cursor, ctx, *, allow_sign_in=True):
-        root = await self.home(snapshot, code)
+    async def course_index(self, root, ctx, *, allow_sign_in=True):
         self.sync_identity()
-        cache = self.indexes.get(root)
-        if not cache or time.monotonic() >= cache[0]:
-            first_page = await self.load(root, root, ctx, allow_sign_in=allow_sign_in)
-            rows, page_texts, complete = await self.crawl(
-                root, first_page, ctx, seconds=8
-            )
-            expires = time.monotonic() + 120
-            cache = expires, rows, complete
-            self.indexes[root] = cache
-            if complete:
-                self.page_cache[root] = (expires, page_texts, True)
+        cached = self.indexes.get(root)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1:]
+        first_page = await self.load(root, root, ctx, allow_sign_in=allow_sign_in)
+        rows, files, texts, complete = await self.crawl(
+            root, first_page, ctx, seconds=8
+        )
+        self._cache_crawl(root, rows, files, texts, complete)
+        return rows, files, complete
+
+    async def pages(self, code, snapshot, query, cursor, ctx):
+        root = await self.home(snapshot, code)
+        rows, _, complete = await self.course_index(root, ctx)
         needle = fold(query)
-        matches = [row for row in cache[1] if needle in fold(row["title"])]
-        return {"source": root, "complete": cache[2], **batch(matches, cursor, 50)}
+        matches = [row for row in rows if needle in fold(row["title"])]
+        return {"source": root, "complete": complete, **batch(matches, cursor, 50)}
 
     async def list_attachments(self, code, snapshot, query, extension, cursor, ctx):
         """List attachments linked from the pages that list_pages discovers."""
         ext = extension.strip().lower().lstrip(".")
         root = await self.home(snapshot, code)
-        index = await self.pages(code, snapshot, "", 0, ctx)
+        _, files, complete = await self.course_index(root, ctx)
         needle = fold(query)
         matches = [
             row
-            for row in self.found_attachments.get(root, [])
+            for row in files
             if (needle in fold(row["title"]) or needle in fold(row["filename"]))
             and (not ext or posixpath.splitext(row["filename"])[1].lower() == "." + ext)
         ]
         return {
             "source": root,
-            "complete": index["complete"],
+            "complete": complete,
             **batch(matches, cursor, 50),
         }
 
@@ -575,12 +688,12 @@ class Materials:
             _, page_texts, complete = cached
         else:
             first_page = await self.load(root, root, ctx)
-            rows, page_texts, complete = await self.crawl(
+            rows, files, page_texts, complete = await self.crawl(
                 root, first_page, ctx, seconds=20
             )
-            expires = time.monotonic() + 120
-            self.page_cache[root] = (expires, page_texts, complete)
-            self.indexes[root] = (expires, rows, complete)
+            self._cache_crawl(
+                root, rows, files, page_texts, complete, include_partial=True
+            )
         matches = []
         for title, source, text in page_texts:
             if snippet := snippet_from_text(text, needle):
@@ -589,6 +702,7 @@ class Materials:
 
     async def reference(self, snapshot, code, url, kind):
         root = await self.home(snapshot, code)
+        self.sync_identity()
         target = urldefrag(url or root).url
         if (
             not (kind == "page" and target == root)
@@ -602,18 +716,10 @@ class Materials:
     async def read(self, code, snapshot, url, heading, offset, ctx):
         root, target = await self.reference(snapshot, code, url, "page")
         title, nav, links, main, source = await self.load(root, target, ctx)
-        text = markdownify(str(main), heading_style="ATX", bullets="-").strip()
         heading = heading or unquote(urlsplit(url or "").fragment)
         if heading:
-            node = main.find(id=heading)
-            if node and node.name in {f"h{i}" for i in range(1, 7)}:
-                heading = node.get_text(" ", strip=True)
-            section = extract_heading_section(text, heading)
-            if section is None:
-                raise CoursesError(
-                    "UNKNOWN_HEADING: Read the page without a fragment to see available headings."
-                )
-            text = section
+            main = heading_section(main, heading)
+        text = markdownify(str(main), heading_style="ATX", bullets="-").strip()
         if offset < 0 or offset > len(text):
             raise CoursesError("INVALID_OFFSET: Offset is outside the page.")
         return {
@@ -628,9 +734,16 @@ class Materials:
     async def _run_pdf_worker(self, content, *args):
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
+            "-I",
             "-m",
             "fit_courses.pdf",
             *args,
+            env={
+                k: os.environ[k]
+                for k in ("LANG", "LC_ALL", "TMPDIR", "PATH")
+                if k in os.environ
+            },
+            cwd=tempfile.gettempdir(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -666,6 +779,7 @@ class Materials:
             return doc
         doc = await self.portal.fetch(target, root, ctx, method="HEAD")
         self.sync_identity()
+        self._references(root)[target] = "attachment"
         if doc.media_type == "application/pdf":
             doc = await self.portal.fetch(target, root, ctx, limit=MAX_FILE)
             self.sync_identity()
@@ -680,18 +794,23 @@ class Materials:
             return doc
         return doc
 
-    async def fetch_download(self, root, target, ctx):
+    async def fetch_download(self, root, target, ctx, *, sink=None):
         """Fetch a file that is only saved to disk, so larger files are allowed."""
         self.sync_identity()
         cached = self._get_cached_attachment(root, target)
         if cached is not None:
+            if sink is not None:
+                generation = self.generation
+                await asyncio.to_thread(sink.write, cached.content)
+                await self.check_session(generation)
             return cached
         doc = await self.portal.fetch(
-            target, root, ctx, limit=MAX_DOWNLOAD, seconds=DOWNLOAD_SECONDS
+            target, root, ctx, limit=MAX_DOWNLOAD, seconds=DOWNLOAD_SECONDS, sink=sink
         )
         self.sync_identity()
         # Reading tools share this cache, so their smaller limit still applies.
-        if len(doc.content) <= MAX_FILE:
+        self._references(root)[target] = "attachment"
+        if sink is None and len(doc.content) <= MAX_FILE:
             self._put_cached_attachment(root, target, doc)
         return doc
 
@@ -711,17 +830,19 @@ class Materials:
             "bytes": doc.size if doc.size is not None else len(doc.content) or None,
         }
         if doc.content.startswith(b"%PDF-"):
+            generation = self.generation
             extracted = await self._run_pdf_worker(
                 doc.content,
                 str(start),
                 str(end or start + MAX_PAGES_PER_CALL - 1),
                 str(offset),
             )
+            await self.check_session(generation)
             result.update(extracted)
         elif doc.media_type == "application/pdf" or name.lower().endswith(".pdf"):
             raise CoursesError("PDF_ERROR: Missing PDF header.")
         elif (
-            doc.content
+            0 < len(doc.content) <= MAX_TEXT_FILE
             and is_text_attachment(doc.url, media_type)
             and b"\x00" not in doc.content
         ):
@@ -748,7 +869,9 @@ class Materials:
         doc = await self._fetch_attachment_doc(root, target, ctx, force_full=True)
         if not doc.content.startswith(b"%PDF-"):
             raise CoursesError("PDF_ERROR: The selected attachment is not a PDF.")
+        generation = self.generation
         info = await self._run_pdf_worker(doc.content, "info", str(page))
+        await self.check_session(generation)
         proc = await asyncio.create_subprocess_exec(
             pdftoppm,
             "-jpeg",
@@ -762,21 +885,44 @@ class Materials:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if not k.startswith("COURSES_")},
             preexec_fn=apply_limits if sys.platform != "win32" else None,
         )
         try:
             async with asyncio.timeout(20):
-                out, _ = await proc.communicate(doc.content)
+
+                async def feed():
+                    try:
+                        proc.stdin.write(doc.content)
+                        await proc.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        proc.stdin.close()
+
+                writer = asyncio.create_task(feed())
+                try:
+                    out = bytearray()
+                    while chunk := await proc.stdout.read(65536):
+                        if len(out) + len(chunk) > MAX_RENDER_BYTES:
+                            raise CoursesError(
+                                "TOO_LARGE: Rendered image exceeds size limit."
+                            )
+                        out.extend(chunk)
+                    await writer
+                    await proc.wait()
+                finally:
+                    writer.cancel()
+                    await asyncio.gather(writer, return_exceptions=True)
         except TimeoutError:
             raise CoursesError("PDF_ERROR: PDF page rendering timed out.") from None
         finally:
             if proc.returncode is None:
                 proc.kill()
-                await proc.wait()
+                await proc.communicate()
+        await self.check_session(generation)
         if proc.returncode or not out.startswith(b"\xff\xd8"):
             raise CoursesError("PDF_ERROR: Unable to render this PDF page.")
-        if len(out) > MAX_RENDER_BYTES:
-            raise CoursesError("TOO_LARGE: Rendered image exceeds size limit.")
         name = unquote(urlsplit(doc.url).path.split("/")[-1])
         meta = {
             "source": doc.url,
@@ -788,4 +934,4 @@ class Materials:
             "media_type": "image/jpeg",
             "bytes": len(out),
         }
-        return meta, out
+        return meta, bytes(out)

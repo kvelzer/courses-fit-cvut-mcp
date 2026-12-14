@@ -1,11 +1,14 @@
 """HTTP-first FIT sign-in, semester discovery, optional Playwright fallback, and renewal consent."""
 
 import asyncio
+import math
 import os
 import re
 import shutil
 import sys
-from http.cookies import SimpleCookie
+import time
+from email.utils import parsedate_to_datetime
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -27,6 +30,20 @@ MAX_SEMESTER_PROBES = 24
 
 class CoursesError(Exception):
     """Only fixed, user-facing messages belong here."""
+
+
+class RateLimited(CoursesError):
+    def __init__(self, value):
+        try:
+            delay = (
+                int(value)
+                if value.isdecimal()
+                else parsedate_to_datetime(value).timestamp() - time.time()
+            )
+            self.seconds = max(1, math.ceil(float(delay)))
+        except (ValueError, OverflowError, TypeError):
+            self.seconds = 1
+        super().__init__(f"RATE_LIMITED: Retry in {self.seconds} seconds.")
 
 
 class BrowserUnavailable(Exception):
@@ -82,7 +99,7 @@ def _store_cookies(jar, host, response):
         parsed = SimpleCookie()
         try:
             parsed.load(raw)
-        except Exception:
+        except (CookieError, ValueError):
             continue
         for name, morsel in parsed.items():
             domain = (morsel["domain"] or "").strip().lstrip(".").lower()
@@ -133,10 +150,32 @@ def chrome_options(visible=False, driver=None):
     }
 
 
+class PartialSemesters(CoursesError):
+    def __init__(self, choices):
+        super().__init__("SNAPSHOTS_UNAVAILABLE: Semester discovery was interrupted.")
+        self.choices = choices
+
+
+async def _bundle_text(client, url):
+    async with client.stream(
+        "GET", url, headers={"User-Agent": USER_AGENT}, follow_redirects=False
+    ) as response:
+        if response.status_code != 200:
+            return None
+        content = bytearray()
+        async for chunk in response.aiter_bytes(65536):
+            if len(content) + len(chunk) > MAX_BUNDLE_BYTES:
+                return None
+            content.extend(chunk)
+        return content.decode("utf-8", errors="replace")
+
+
 async def http_semesters(current_semester=None, *, client=None):
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=15)
+    found = set()
+    complete = True
     try:
         resp = await client.get(
             ORIGIN + "/", headers={"User-Agent": USER_AGENT}, follow_redirects=False
@@ -151,12 +190,11 @@ async def http_semesters(current_semester=None, *, client=None):
             script_url = urljoin(ORIGIN + "/", script["src"])
             if not _same_origin(script_url, ORIGIN):
                 continue
-            bundle = await client.get(
-                script_url, headers={"User-Agent": USER_AGENT}, follow_redirects=False
-            )
-            if bundle.status_code != 200 or len(bundle.content) > MAX_BUNDLE_BYTES:
+            bundle = await _bundle_text(client, script_url)
+            if bundle is None:
+                complete = False
                 continue
-            found.update(re.findall(r'["\'`](B\d{3})["\'`]', bundle.text))
+            found.update(re.findall(r'["\'`](B\d{3})["\'`]', bundle))
         if (
             found
             and current_semester
@@ -177,11 +215,24 @@ async def http_semesters(current_semester=None, *, client=None):
                 )
                 if head.status_code == 200 and content_type == "application/json":
                     found.add(candidate)
+                elif head.status_code == 429 or head.status_code >= 500:
+                    complete = False
+                    break
+                elif head.status_code not in (200, 404, 410):
+                    complete = False
                 if candidate == current_semester:
                     break
                 candidate = _next_semester(candidate)
-        return sorted(found, reverse=True)
+            else:
+                if candidate <= current_semester:
+                    complete = False
+        choices = sorted(found, reverse=True)
+        if choices and not complete:
+            raise PartialSemesters(choices)
+        return choices
     except (httpx.HTTPError, TimeoutError):
+        if found:
+            raise PartialSemesters(sorted(found, reverse=True)) from None
         raise CoursesError(
             "SNAPSHOTS_UNAVAILABLE: Could not fetch published semester list."
         ) from None
@@ -193,7 +244,9 @@ async def http_semesters(current_semester=None, *, client=None):
 async def browser_semesters():
     async_playwright, BrowserError = _load_playwright()
     if async_playwright is None:
-        raise BrowserUnavailable("Optional Playwright browser support is not installed.")
+        raise BrowserUnavailable(
+            "Optional Playwright browser support is not installed."
+        )
     try:
         async with async_playwright() as driver:
             browser = await driver.chromium.launch(**chrome_options(driver=driver))
@@ -220,6 +273,8 @@ async def semesters(current_semester=None, *, client=None):
         found = await http_semesters(current_semester, client=client)
         if found:
             return found
+    except PartialSemesters:
+        raise
     except CoursesError:
         pass
     try:
@@ -228,9 +283,7 @@ async def semesters(current_semester=None, *, client=None):
             return found
     except BrowserUnavailable:
         pass
-    raise CoursesError(
-        "SNAPSHOTS_UNAVAILABLE: Could not discover published semesters."
-    )
+    raise CoursesError("SNAPSHOTS_UNAVAILABLE: Could not discover published semesters.")
 
 
 async def _follow_auth_redirects(client, jar, method, url, *, data=None):
@@ -253,7 +306,11 @@ async def _follow_auth_redirects(client, jar, method, url, *, data=None):
         _store_cookies(jar, host, response)
         if response.is_redirect and "location" in response.headers:
             target = urljoin(current_url, response.headers["location"])
-            if _allowed_auth_host(target) is None:
+            if _allowed_auth_host(target) is None or (
+                current_data is not None
+                and response.status_code not in (301, 302, 303)
+                and not _same_origin(target, IDP)
+            ):
                 raise CoursesError(
                     "AUTH_FAILED: Unexpected redirect during FIT sign-in."
                 )
@@ -362,6 +419,14 @@ async def http_refresh(refresh_token, target_url, *, client=None):
             },
             follow_redirects=False,
         )
+        if response.status_code == 429 or (
+            response.status_code == 503 and "retry-after" in response.headers
+        ):
+            raise RateLimited(response.headers.get("retry-after", "1"))
+        if response.status_code >= 500 or response.status_code == 408:
+            raise CoursesError(
+                "UPSTREAM_ERROR: Could not refresh the session. Retry later."
+            )
         _store_cookies(jar, "courses.fit.cvut.cz", response)
         access_token = jar["courses.fit.cvut.cz"].get(COOKIE)
         if not access_token:
@@ -370,7 +435,9 @@ async def http_refresh(refresh_token, target_url, *, client=None):
             REFRESH_COOKIE, refresh_token
         )
     except (httpx.HTTPError, TimeoutError):
-        return None, None
+        raise CoursesError(
+            "NETWORK_ERROR: Could not refresh the session. Retry later."
+        ) from None
     finally:
         if owns_client:
             await client.aclose()
@@ -498,7 +565,7 @@ class Authentication:
         self.refresh_token = None
         self.token_store = token_store
         self._explicit_config = bool(self.token or self.username or self.password)
-        self._loaded_pair = None
+        self._stored = None
         if bool(self.username) != bool(self.password):
             raise CoursesError(
                 "Set both COURSES_USERNAME and COURSES_PASSWORD or leave both blank."
@@ -515,99 +582,111 @@ class Authentication:
                 self.token = stored.access_token
                 self.refresh_token = stored.refresh_token
                 self.source = stored.backend
-                self._loaded_pair = (stored.access_token, stored.refresh_token)
+                self._stored = stored
             else:
                 self.source = "anonymous"
         self.outcome = "untested"
         self.approval = "unasked"
         self.lock = asyncio.Lock()
         self.generation = 0
+        self.external_changes = 0
 
-    async def _persist_tokens(self, access_token, refresh_token):
-        if self.token_store is None or self._explicit_config:
-            return
-        force_file = self.source == "token_file"
-        try:
-            backend = await asyncio.to_thread(
-                self.token_store.save,
-                access_token,
-                refresh_token,
-                force_file=force_file,
-            )
-            self.source = backend
-            self._loaded_pair = (access_token, refresh_token)
-        except TokenStoreError:
-            pass
+    def _adopt(self, stored):
+        self._stored = stored
+        self.token = stored.access_token if stored else None
+        self.refresh_token = stored.refresh_token if stored else None
+        self.source = stored.backend if stored else "anonymous"
+        self.outcome = "signed_in" if stored else "untested"
+        self.approval = "unasked"
+        self.generation += 1
 
     async def _reload_stored_tokens(self):
         if self.token_store is None or self._explicit_config:
             return False
         stored = await asyncio.to_thread(self.token_store.load)
-        if stored is None:
+        if stored == self._stored:
             return False
-        pair = (stored.access_token, stored.refresh_token)
-        if pair == self._loaded_pair:
-            return False
-        self.token = stored.access_token
-        self.refresh_token = stored.refresh_token
-        self.source = stored.backend
-        self._loaded_pair = pair
-        self.outcome = "signed_in"
-        self.generation += 1
+        self._adopt(stored)
+        self.external_changes += 1
         return True
+
+    async def sync_store(self):
+        """Check external login/logout before reading cached or protected data."""
+        if self.token_store is None or self._explicit_config:
+            return
+        try:
+            async with self.lock:
+                await self._reload_stored_tokens()
+        except TokenStoreError as exc:
+            raise CoursesError(f"SESSION_ERROR: {exc}") from None
+
+    async def _persist_tokens(self, access_token, refresh_token):
+        stored = await asyncio.to_thread(
+            self.token_store.replace_if_current,
+            self._stored,
+            access_token,
+            refresh_token,
+        )
+        if stored is None:
+            await self._reload_stored_tokens()
+            return
+        self._adopt(stored)
+
+    async def _stored_sign_in(self, ctx, target_url):
+        if await self._reload_stored_tokens() and self.token:
+            return
+        if not self.token:
+            raise CoursesError(
+                "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
+            )
+        if self.outcome == "login_failed":
+            raise CoursesError(
+                "AUTH_FAILED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+            )
+        if self.refresh_token and target_url:
+            async with self.token_store.refresh_lock():
+                if await self._reload_stored_tokens():
+                    if not self.token:
+                        raise CoursesError(
+                            "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal."
+                        )
+                    return
+                refreshed, next_refresh = await http_refresh(
+                    self.refresh_token, target_url
+                )
+                if refreshed:
+                    await self._persist_tokens(refreshed, next_refresh)
+                    return
+                self.refresh_token = None
+        self.outcome = "cookie_rejected"
+        async_playwright, _ = _load_playwright()
+        if not (display_available() and async_playwright is not None):
+            raise CoursesError(
+                "AUTH_REQUIRED: Your saved FIT Courses session expired. "
+                "Run 'fit-courses-mcp login' in a terminal, then retry."
+            )
+        if self.approval == "unasked":
+            self.approval = "granted" if await ask_renewal(ctx) else "declined"
+        if self.approval != "granted":
+            raise CoursesError(
+                "RENEWAL_DECLINED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+            )
+        try:
+            tokens = await browser_login(None, None)
+        except CoursesError:
+            self.outcome = "login_failed"
+            raise
+        await self._persist_tokens(*_unpack_tokens(tokens))
 
     async def sign_in(self, ctx, generation, *, target_url=None):
         async with self.lock:
             if generation != self.generation:
                 return
             if not self._explicit_config:
-                if await self._reload_stored_tokens():
-                    return
-                if self.outcome == "login_failed":
-                    raise CoursesError(
-                        "AUTH_FAILED: Run 'fit-courses-mcp login' in a terminal to sign in again."
-                    )
-                if self.refresh_token and target_url:
-                    refreshed, next_refresh = await http_refresh(
-                        self.refresh_token, target_url
-                    )
-                    if refreshed:
-                        self.token = refreshed
-                        self.refresh_token = next_refresh
-                        await self._persist_tokens(refreshed, next_refresh)
-                        self.outcome = "signed_in"
-                        self.generation += 1
-                        return
-                    self.refresh_token = None
-                if not self.token and not self.generation:
-                    raise CoursesError(
-                        "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
-                    )
-                self.outcome = "cookie_rejected"
-                async_playwright, _ = _load_playwright()
-                if not (display_available() and async_playwright is not None):
-                    raise CoursesError(
-                        "AUTH_REQUIRED: Your saved FIT Courses session expired. "
-                        "Run 'fit-courses-mcp login' in a terminal, then retry."
-                    )
-                if self.approval == "unasked":
-                    self.approval = "granted" if await ask_renewal(ctx) else "declined"
-                if self.approval != "granted":
-                    raise CoursesError(
-                        "RENEWAL_DECLINED: Run 'fit-courses-mcp login' in a terminal to sign in again."
-                    )
                 try:
-                    tokens = await browser_login(None, None)
-                except CoursesError:
-                    self.outcome = "login_failed"
-                    raise
-                access_token, refresh_token = _unpack_tokens(tokens)
-                self.token = access_token
-                self.refresh_token = refresh_token
-                await self._persist_tokens(access_token, refresh_token)
-                self.outcome = "signed_in"
-                self.generation += 1
-                return
+                    return await self._stored_sign_in(ctx, target_url)
+                except TokenStoreError as exc:
+                    raise CoursesError(f"SESSION_ERROR: {exc}") from None
 
             if self.outcome == "login_failed":
                 raise CoursesError(

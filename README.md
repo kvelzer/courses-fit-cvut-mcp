@@ -49,12 +49,16 @@ Sign in once from your terminal (recommended):
 .venv/bin/fit-courses-mcp login
 ```
 
-This prompts for your FIT username and password over pure HTTP, exchanges them through the official FIT sign-in flow for Courses-scoped OAuth tokens (`oauth_access_token` and `oauth_refresh_token`), and discards your password immediately. Only the Courses tokens are saved — in your OS keyring by default, or in a private `0600` file (`~/.config/fit-courses-mcp/tokens.json`, or `$XDG_CONFIG_HOME/fit-courses-mcp/tokens.json`) on headless systems without a keyring.
+This prompts for your FIT username and password in the terminal, exchanges them through the official FIT sign-in flow for Courses-scoped OAuth tokens (`oauth_access_token` and `oauth_refresh_token`), and discards your password immediately. Only the Courses tokens are saved — in your OS keyring by default, or in a private `0600` file (`~/.config/fit-courses-mcp/tokens.json`, or `$XDG_CONFIG_HOME/fit-courses-mcp/tokens.json`) on headless systems without a keyring.
 
 - No `--env-file` is needed when registering the server with your MCP client.
 - When the short-lived access token expires, the server silently refreshes and rotates it over pure HTTP using the stored refresh token.
 - If the saved session expires or you sign in after starting your MCP client, run `fit-courses-mcp login` in a terminal and retry — no client restart is required.
 - Use `.venv/bin/fit-courses-mcp login --browser` to sign in through a browser window (needed for interactive MFA or if you prefer entering your password only on FIT's page; requires `.[browser]`), `--file` to store tokens in the private `0600` file instead of the OS keyring, `.venv/bin/fit-courses-mcp status` to check your saved session, and `.venv/bin/fit-courses-mcp logout` to clear stored tokens.
+
+Running servers check the saved session before using protected or cached materials. After login or logout, rediscover any links from the previous session. If the account changes during a request, retry after `IDENTITY_CHANGED`. An interrupted renewal can be retried without entering a password. For a rate limit, wait for the reported delay first.
+
+The server uses private lock files and a `tokens.state` file in the same configuration directory to coordinate local clients. The state file records which storage backend is active and a random revision. These files contain no passwords or tokens and can remain after logout. Use the same configuration directory for all clients. If logout reports that a backend could not be cleared, unlock it or restore access and run logout again. Logout clears local sessions. Explicit environment overrides remain active until you remove them and restart those clients.
 
 ### Secondary options (not recommended)
 
@@ -73,7 +77,7 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 
 | Tool | How to use it |
 |---|---|
-| `list_snapshots` | See published semester choices. `complete: false` indicates that semester discovery was unavailable. |
+| `list_snapshots` | See published semester choices. `complete: false` means discovery was interrupted or unavailable. The list may still contain verified choices. |
 | `find_courses` | Search courses (and the built-in `SZZ`/`SFE` state-exam portals) by code or Czech/English name. Use `active`, `language`, `snapshot` and `next_cursor` to filter and paginate. |
 | `list_pages` | Supply an exact course or `SZZ`/`SFE` code and optional title query. Results include breadcrumbs. `complete: false` indicates a bounded or interrupted crawl. |
 | `list_attachments` | Supply an exact course or `SZZ`/`SFE` code to list files linked from its pages (PDFs, archives, code), each with the first page found linking to it. Filter with `query` (title or filename) and `extension` (e.g. `pdf`). It reuses the `list_pages` crawl, so `complete: false` means some pages were not read. Pass a returned `url` to `get_attachment`. |
@@ -87,9 +91,9 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 
 ### Save files
 
-`download_attachment` is the only tool that writes. Clients with MCP form elicitation (such as Claude Code) ask before the first save into a folder, and the approval lasts until the server restarts; a decline also lasts for the session. For clients without prompts, or to skip the question, append `--download-dir /absolute/folder` after the executable when registering the server: that folder is pre-approved and becomes the default when no `directory` is given. Choose a dedicated download folder. Approval applies to the resolved path and its subfolders. Files are created with private permissions. Publishing new files requires filesystem hard-link support. Clients without form prompts must choose a new filename if the destination exists. Files up to 200 MB can be saved; `get_attachment`, `get_attachment_image` and `search_attachments` read files up to 20 MB.
+`download_attachment` is the only tool that saves teaching materials to disk. Automatic sign-in renewal can update local session storage. Clients with MCP form elicitation (such as Claude Code) ask before the first save into a folder, and the approval lasts until the server restarts; a decline also lasts for the session. For clients without prompts, or to skip the question, append `--download-dir /absolute/folder` after the executable when registering the server: that folder is pre-approved and becomes the default when no `directory` is given. Choose a dedicated download folder. Approval applies to the resolved path and its subfolders. Files are created with private permissions. Publishing new files requires filesystem hard-link support. Clients without form prompts must choose a new filename if the destination exists. Downloads stream up to 200 MiB into a private temporary file in the approved folder. The completed file is published atomically. PDF extraction, rendering and indexing accept up to 20 MiB per file. Text and code extraction and indexing accept up to 1 MiB. Larger text files return metadata when their size is known, or a size error if the limit is reached while reading. They count as failed files in attachment searches.
 
-External sites are returned as links. PDF text extraction uses a bounded worker and reports both `has_text` and `image_count`; use `get_attachment_image` when a slide or page relies on diagrams or scans. Course content search scans up to 100 HTML pages with a 20-second crawl budget after loading the homepage and reuses cached page text within the session. If `complete` is false, the result covers only the pages the crawl could read. To sign in for a protected subpage, open it directly with `read_page` and retry the search.
+External sites are returned as links. PDF text extraction uses a bounded worker and reports both `has_text` and `image_count`; use `get_attachment_image` when a slide or page relies on diagrams or scans. Course content search scans up to 100 HTML pages with a 20-second crawl budget after loading the homepage and reuses cached page text for up to two minutes within an estimated 32 MiB crawl cache. Links from the 128 most recently recorded course roots are retained for discovery. If a link expires, rediscover it on the course site. If `complete` is false, the result covers only the pages the crawl could read. To sign in for a protected subpage, open it directly with `read_page` and retry the search.
 
 ## Development
 
@@ -98,7 +102,7 @@ External sites are returned as links. PDF text extraction uses a bounded worker 
 .venv/bin/python -m pytest -q
 ```
 
-The offline tests use synthetic credentials and materials.
+The offline tests use synthetic credentials and materials. Install `pdftoppm` (on Debian or Ubuntu, `sudo apt-get install poppler-utils`) for the rendering tests. CI builds the wheel and runs the offline suite on Python 3.11 and 3.14.
 
 To rerun the packaged stdio smoke test against FIT, run `FIT_COURSES_LIVE=1 .venv/bin/python -m pytest -q tests/test_live.py`. Add `FIT_COURSES_LIVE_ENV_FILE="$PWD/.env"` to test a protected read using the credentials or cookie configured there. This check uses BI-ML1.21, SZZ, the B232 archive and, when enabled, BIE-BEK.21.
 

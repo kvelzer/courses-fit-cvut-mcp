@@ -86,6 +86,8 @@ class AttachmentIndex:
         if doc.content.startswith(b"%PDF-"):
             extracted = await materials._run_pdf_worker(doc.content, "text")
             return {"pages": extracted["pages"], "truncated": extracted["truncated"]}
+        if len(doc.content) > MAX_TEXT_FILE:
+            raise CoursesError("TOO_LARGE: Text attachment exceeds the reading limit.")
         if b"\x00" in doc.content or doc.media_type in ("text/html", "application/pdf"):
             raise CoursesError("UNSUPPORTED_FILE: No searchable text format.")
         text = " ".join(doc.content.decode("utf-8", errors="replace").split())
@@ -143,12 +145,14 @@ class AttachmentIndex:
         root = await materials.home(snapshot, code)
         self._sync_identity()
         generation = self.generation
-        crawl = await materials.pages(code, snapshot, "", 0, ctx, allow_sign_in=False)
+        _, files, complete = await materials.course_index(
+            root, ctx, allow_sign_in=False
+        )
         self._check_generation(generation)
         self._expire()
         candidates = [
             row
-            for row in materials.found_attachments.get(root, [])
+            for row in files
             if searchable(row["url"])
             and (not ext or _extension(row["url"]) == "." + ext)
         ]
@@ -176,11 +180,12 @@ class AttachmentIndex:
         matches, failed, truncated = await asyncio.to_thread(
             self._match, entries, needle
         )
+        await materials.portal.auth.sync_store()
         self._check_generation(generation)
         retry = max(0, math.ceil(materials.portal.retry_at - time.monotonic()))
         return {
             "source": root,
-            "complete": crawl["complete"]
+            "complete": complete
             and not (remaining or failed or truncated or limited or retry),
             "files_searched": len(entries) - failed,
             "files_pending": remaining,

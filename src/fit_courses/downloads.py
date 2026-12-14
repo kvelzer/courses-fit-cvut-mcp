@@ -140,45 +140,53 @@ class Downloads:
             if result.action != "accept" or not result.data.approve:
                 raise CoursesError("OVERWRITE_DECLINED: Existing file kept.")
 
-    def write(self, folder, filename, content, overwrite):
-        filename = safe_filename(filename)
+    @contextmanager
+    def stage(self, folder):
         with self._directory(folder) as directory:
-            try:
-                info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                info = None
-            if info and not stat.S_ISREG(info.st_mode):
-                raise CoursesError(
-                    "INVALID_FILENAME: The target is not a regular file."
-                )
-            if info and not overwrite:
-                raise FileExistsError(filename)
             temp = f".fit-{secrets.token_hex(16)}.part"
             fd = os.open(
                 temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
             )
             try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(content)
-                if info and overwrite:
-                    os.replace(
-                        temp, filename, src_dir_fd=directory, dst_dir_fd=directory
-                    )
-                else:
-                    # Atomic publication without replacing a concurrent writer's file.
-                    os.link(
-                        temp,
-                        filename,
-                        src_dir_fd=directory,
-                        dst_dir_fd=directory,
-                        follow_symlinks=False,
-                    )
+                with os.fdopen(fd, "wb", buffering=8192) as handle:
+                    yield directory, temp, handle
             finally:
                 try:
                     os.unlink(temp, dir_fd=directory)
                 except FileNotFoundError:
                     pass
+
+    def publish(self, folder, directory, temp, filename, overwrite):
+        filename = safe_filename(filename)
+        with self._directory(folder) as current:
+            if not os.path.samestat(os.fstat(directory), os.fstat(current)):
+                raise CoursesError("INVALID_DIRECTORY: The destination folder changed.")
+        try:
+            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info and not stat.S_ISREG(info.st_mode):
+            raise CoursesError("INVALID_FILENAME: The target is not a regular file.")
+        if info and not overwrite:
+            raise FileExistsError(filename)
+        if info:
+            os.replace(temp, filename, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            # Never replace a file created concurrently after the stat.
+            os.link(
+                temp,
+                filename,
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+                follow_symlinks=False,
+            )
         return folder / filename, info is not None
+
+    def write(self, folder, filename, content, overwrite):
+        with self.stage(folder) as (directory, temp, handle):
+            handle.write(content)
+            handle.close()
+            return self.publish(folder, directory, temp, filename, overwrite)
 
 
 async def download(
@@ -188,23 +196,30 @@ async def download(
     folder = downloads.folder(directory)
     if filename:
         filename = safe_filename(filename)
+    generation = materials.generation
     await downloads.approve(folder, ctx)
-    doc = await materials.fetch_download(root, target, ctx)
-    name = filename or safe_filename(unquote(urlsplit(doc.url).path.rsplit("/", 1)[-1]))
+    await materials.check_session(generation)
     try:
-        try:
-            path, existed = await asyncio.to_thread(
-                downloads.write, folder, name, doc.content, False
+        with downloads.stage(folder) as (directory_fd, temp, handle):
+            doc = await materials.fetch_download(root, target, ctx, sink=handle)
+            generation = materials.generation
+            size = handle.tell()
+            handle.close()
+            name = filename or safe_filename(
+                unquote(urlsplit(doc.url).path.rsplit("/", 1)[-1])
             )
-        except FileExistsError:
-            if not overwrite:
-                raise CoursesError(
-                    "FILE_EXISTS: Choose another filename or request an overwrite."
-                ) from None
-            await downloads.confirm_overwrite(folder / name, ctx)
-            path, existed = await asyncio.to_thread(
-                downloads.write, folder, name, doc.content, True
-            )
+            args = folder, directory_fd, temp, name
+            await materials.check_session(generation)
+            try:
+                path, existed = downloads.publish(*args, False)
+            except FileExistsError:
+                if not overwrite:
+                    raise CoursesError(
+                        "FILE_EXISTS: Choose another filename or request an overwrite."
+                    ) from None
+                await downloads.confirm_overwrite(folder / name, ctx)
+                await materials.check_session(generation)
+                path, existed = downloads.publish(*args, True)
     except OSError:
         raise CoursesError(
             "WRITE_FAILED: Could not save the file into the folder."
@@ -214,6 +229,6 @@ async def download(
         "path": str(path),
         "filename": name,
         "media_type": doc.media_type or None,
-        "bytes": len(doc.content),
+        "bytes": size,
         "overwritten": existed,
     }

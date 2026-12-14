@@ -76,9 +76,7 @@ async def run_login(
         access_token, refresh_token = _unpack_tokens(tokens)
         has_refresh = bool(refresh_token)
         try:
-            backend = store.save(
-                access_token, refresh_token, force_file=force_file
-            )
+            backend = store.save(access_token, refresh_token, force_file=force_file)
         finally:
             access_token = None
             refresh_token = None
@@ -122,7 +120,11 @@ async def run_login(
 def run_logout(*, token_store: TokenStore | None = None, out=None) -> int:
     store = token_store if token_store is not None else TokenStore()
     out = out if out is not None else sys.stdout
-    removed = store.clear()
+    try:
+        removed = store.clear()
+    except TokenStoreError as exc:
+        print(str(exc), file=out)
+        return 1
     if not removed:
         print("No saved FIT Courses session found.", file=out)
         return 0
@@ -140,7 +142,11 @@ def run_logout(*, token_store: TokenStore | None = None, out=None) -> int:
 def run_status(*, token_store: TokenStore | None = None, out=None) -> int:
     store = token_store if token_store is not None else TokenStore()
     out = out if out is not None else sys.stdout
-    info = store.status()
+    try:
+        info = store.status()
+    except TokenStoreError as exc:
+        print(str(exc), file=out)
+        return 1
     if not info["authenticated"]:
         print("FIT Courses session: not signed in", file=out)
         print("Run 'fit-courses-mcp login' to sign in.", file=out)
