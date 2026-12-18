@@ -1,4 +1,4 @@
-# FIT Courses MCP
+# FIT CTU Courses (courses.fit.cvut.cz) MCP
 
 An independent MCP server for the FIT CTU course catalogue and teaching materials. Use it with Codex, Claude Code, OpenCode or Antigravity CLI (`agy`) to search and browse course sites. Each client runs the server locally over stdio.
 
