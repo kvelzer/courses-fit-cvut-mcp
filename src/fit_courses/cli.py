@@ -28,7 +28,11 @@ async def run_login(
     try:
         if browser:
             print("Opening FIT Courses sign-in in a browser window...", file=err)
-            tokens = await auth.browser_login(None, None)
+            allow = auth._ALLOW_SSH_LOCAL_DISPLAY.set(True)
+            try:
+                tokens = await auth.browser_login(None, None)
+            finally:
+                auth._ALLOW_SSH_LOCAL_DISPLAY.reset(allow)
         else:
             user = (username or "").strip()
             if not user:

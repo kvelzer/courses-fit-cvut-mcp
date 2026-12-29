@@ -208,7 +208,7 @@ async def test_stored_session_picks_up_external_login_without_restart(
     auth = Authentication({}, token_store=store)
     assert auth.source == "anonymous"
 
-    with pytest.raises(CoursesError, match="fit-courses-mcp login"):
+    with pytest.raises(CoursesError, match=r"fit-courses-mcp['\"]? login"):
         await auth.sign_in(elicit_context(), 0, target_url=ROOT + "index.html")
 
     # User runs `fit-courses-mcp login` in another terminal.
@@ -223,7 +223,7 @@ async def test_stored_session_picks_up_external_login_without_restart(
     monkeypatch.setattr(
         auth_module, "http_refresh", AsyncMock(return_value=(None, None))
     )
-    with pytest.raises(CoursesError, match="fit-courses-mcp login"):
+    with pytest.raises(CoursesError, match=r"fit-courses-mcp['\"]? login"):
         await auth.sign_in(elicit_context(), 1, target_url=ROOT + "index.html")
     assert auth.outcome == "cookie_rejected"
 

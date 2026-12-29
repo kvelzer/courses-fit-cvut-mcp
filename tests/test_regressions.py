@@ -493,3 +493,334 @@ def test_logout_file_error_and_retry(store, monkeypatch):
         assert run_logout(token_store=store) == 1
     assert store.path.exists() and store.load() is None
     assert run_logout(token_store=store) == 0 and not store.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_http_refresh_redirects_cookies_and_cycles():
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, str(request.url), request.headers.get("cookie")))
+        path = request.url.path
+        if path == "/DEMO/":
+            # Relative redirect (no leading slash) with no cookies.
+            return httpx.Response(302, headers={"location": "index.html"})
+        if path == "/DEMO/index.html":
+            return httpx.Response(
+                200,
+                headers=[
+                    ("set-cookie", "oauth_access_token=fresh-acc; Path=/; Secure"),
+                    ("set-cookie", "oauth_refresh_token=fresh-ref; Path=/; Secure"),
+                ],
+            )
+        if path == "/DEMO/unrotated":
+            return httpx.Response(
+                200,
+                headers=[("set-cookie", "oauth_access_token=acc-only; Path=/; Secure")],
+            )
+        if path == "/DEMO/clear-refresh":
+            return httpx.Response(
+                200,
+                headers=[
+                    ("set-cookie", "oauth_access_token=last-acc; Path=/; Secure"),
+                    (
+                        "set-cookie",
+                        "oauth_refresh_token=stale; Path=/; Max-Age=0; Secure",
+                    ),
+                ],
+            )
+        if path == "/DEMO/clear-expires":
+            return httpx.Response(
+                200,
+                headers=[
+                    ("set-cookie", "oauth_access_token=exp-acc; Path=/; Secure"),
+                    (
+                        "set-cookie",
+                        "oauth_refresh_token=stale; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                    ),
+                ],
+            )
+        if path == "/DEMO/mid-clear":
+            return httpx.Response(
+                302,
+                headers=[
+                    ("location", "index.html"),
+                    ("set-cookie", "oauth_refresh_token=; Path=/; Max-Age=-1"),
+                ],
+            )
+        if path == "/DEMO/offorigin":
+            return httpx.Response(
+                303, headers={"location": auth.IDP + "/oauth/authorize"}
+            )
+        if path == "/DEMO/cycle-a":
+            return httpx.Response(302, headers={"location": "cycle-b"})
+        if path == "/DEMO/cycle-b":
+            return httpx.Response(302, headers={"location": "cycle-a"})
+        if path == "/DEMO/frag":
+            return httpx.Response(302, headers={"location": "frag#section"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        # Relative redirect preserves refresh cookie across hops and rotates both.
+        assert await auth.http_refresh("old-ref", ROOT, client=client) == (
+            "fresh-acc",
+            "fresh-ref",
+        )
+        assert seen == [
+            ("HEAD", ROOT, "oauth_refresh_token=old-ref"),
+            ("HEAD", ROOT + "index.html", "oauth_refresh_token=old-ref"),
+        ]
+
+        # Unrotated refresh token is preserved.
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "unrotated", client=client
+        ) == ("acc-only", "old-ref")
+
+        # Max-Age=0 and past Expires clear refresh_token instead of resurrecting it.
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "clear-refresh", client=client
+        ) == ("last-acc", None)
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "clear-expires", client=client
+        ) == ("exp-acc", None)
+
+        # Mid-redirect clear stops immediately before hop 2.
+        seen.clear()
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "mid-clear", client=client
+        ) == (None, None)
+        assert [u for _, u, _ in seen] == [ROOT + "mid-clear"]
+
+        # Off-origin redirect never forwards refresh token to IDP.
+        seen.clear()
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "offorigin", client=client
+        ) == (None, None)
+        assert [u for _, u, _ in seen] == [ROOT + "offorigin"]
+
+        # 2-step cycle and fragment loop break without burning all 7 hops.
+        seen.clear()
+        assert await auth.http_refresh(
+            "old-ref", ROOT + "cycle-a", client=client
+        ) == (None, None)
+        assert [u for _, u, _ in seen] == [ROOT + "cycle-a", ROOT + "cycle-b"]
+
+        seen.clear()
+        assert await auth.http_refresh("old-ref", ROOT + "frag", client=client) == (
+            None,
+            None,
+        )
+        assert [u for _, u, _ in seen] == [ROOT + "frag"]
+
+
+@pytest.mark.asyncio
+async def test_portal_fetch_refreshes_after_homepage_redirect(store, monkeypatch):
+    seen = []
+    active_access = "refreshed-1"
+
+    def respond(request):
+        seen.append((request.method, str(request.url), request.headers.get("cookie")))
+        if str(request.url) == ROOT:
+            return httpx.Response(302, headers={"location": ROOT + "index.html"})
+        if request.method == "HEAD" and str(request.url) == ROOT + "index.html":
+            cookie = request.headers.get("cookie")
+            if cookie == "oauth_refresh_token=first-refresh":
+                return httpx.Response(
+                    200,
+                    headers=[
+                        (
+                            "set-cookie",
+                            "oauth_access_token=refreshed-1; Path=/; Secure",
+                        ),
+                        ("set-cookie", "oauth_refresh_token=rotated-1; Path=/; Secure"),
+                    ],
+                )
+            if cookie == "oauth_refresh_token=rotated-1":
+                return httpx.Response(
+                    200,
+                    headers=[
+                        (
+                            "set-cookie",
+                            "oauth_access_token=refreshed-2; Path=/; Secure",
+                        ),
+                        ("set-cookie", "oauth_refresh_token=rotated-2; Path=/; Secure"),
+                    ],
+                )
+            return httpx.Response(403)
+        if str(request.url) == ROOT + "index.html":
+            if request.headers.get("cookie") == f"oauth_access_token={active_access}":
+                return httpx.Response(
+                    200, headers={"content-type": "text/html"}, text="<main>ok</main>"
+                )
+            return httpx.Response(303, headers={"location": auth.IDP + "/login.html"})
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    original = auth.http_refresh
+    portal = Portal(Authentication({}, token_store=store))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond)
+    ) as portal.client:
+
+        async def refresh(token, url):
+            return await original(token, url, client=portal.client)
+
+        monkeypatch.setattr(auth, "http_refresh", refresh)
+        # First call: URL not yet in protected_urls.
+        doc = await portal.fetch(ROOT, ROOT, CTX)
+        assert doc.content == b"<main>ok</main>"
+        assert store.load().access_token == "refreshed-1"
+        assert store.load().refresh_token == "rotated-1"
+
+        # Second call: URL already in protected_urls and access token expired again.
+        seen.clear()
+        active_access = "refreshed-2"
+        doc2 = await portal.fetch(ROOT, ROOT, CTX)
+        assert doc2.content == b"<main>ok</main>"
+        assert store.load().access_token == "refreshed-2"
+        assert store.load().refresh_token == "rotated-2"
+
+    assert [u for m, u, _ in seen if m == "HEAD"] == [ROOT + "index.html"]
+    assert all(c is not None for m, _, c in seen if m == "GET")
+
+
+@pytest.mark.asyncio
+async def test_ask_renewal_mcp_error_timeout_and_downloads_mcp_error(
+    store, tmp_path, monkeypatch
+):
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    from fit_courses.downloads import Downloads
+
+    class FakeBrowserError(Exception):
+        pass
+
+    class FakeTimeoutError(FakeBrowserError):
+        pass
+
+    mcp_err = McpError(ErrorData(code=-32601, message="elicitation unsupported"))
+    bad_elicit_ctx = SimpleNamespace(
+        session=SimpleNamespace(
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(
+                    elicitation=SimpleNamespace(form={}, url=None)
+                )
+            )
+        ),
+        elicit=AsyncMock(side_effect=mcp_err),
+    )
+    monkeypatch.setattr(auth, "http_refresh", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(auth, "display_available", lambda: True)
+    monkeypatch.setattr(auth, "_load_playwright", lambda: (object(), FakeBrowserError))
+
+    # Real McpError in ask_renewal -> INTERACTION_REQUIRED, approval stays unasked.
+    session = Authentication({}, token_store=store)
+    with pytest.raises(CoursesError, match="INTERACTION_REQUIRED"):
+        await session.sign_in(bad_elicit_ctx, 0, target_url=ROOT + "index.html")
+    assert session.approval == "unasked"
+
+    # Real McpError in Downloads.approve / confirm_overwrite -> NOT_APPROVED, not declined.
+    dl = Downloads()
+    with pytest.raises(CoursesError, match="DOWNLOAD_NOT_APPROVED"):
+        await dl.approve(tmp_path, bad_elicit_ctx)
+    assert tmp_path not in dl.declined
+    with pytest.raises(CoursesError, match="OVERWRITE_NOT_APPROVED"):
+        await dl.confirm_overwrite(tmp_path / "file.pdf", bad_elicit_ctx)
+
+    # accept with data=None returns False safely without AttributeError.
+    none_data_ctx = SimpleNamespace(
+        session=bad_elicit_ctx.session,
+        elicit=AsyncMock(return_value=SimpleNamespace(action="accept", data=None)),
+    )
+    assert await auth.ask_renewal(none_data_ctx) is False
+
+    # Post-launch Playwright TimeoutError -> INTERACTION_REQUIRED, approval stays unasked.
+    class TimeoutDriver:
+        async def __aenter__(self):
+            page = SimpleNamespace(
+                set_content=AsyncMock(),
+                wait_for_function=AsyncMock(side_effect=FakeTimeoutError("timeout")),
+            )
+            browser = SimpleNamespace(
+                new_page=AsyncMock(return_value=page),
+                close=AsyncMock(),
+            )
+            return SimpleNamespace(
+                chromium=SimpleNamespace(launch=AsyncMock(return_value=browser))
+            )
+
+        async def __aexit__(self, *args):
+            return False
+
+    no_elicit_ctx = SimpleNamespace(
+        session=SimpleNamespace(
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(elicitation=None)
+            )
+        )
+    )
+    monkeypatch.setattr(
+        auth, "_load_playwright", lambda: (lambda: TimeoutDriver(), FakeBrowserError)
+    )
+    session2 = Authentication({}, token_store=store)
+    with pytest.raises(CoursesError, match="INTERACTION_REQUIRED"):
+        await session2.sign_in(no_elicit_ctx, 0, target_url=ROOT + "index.html")
+    assert session2.approval == "unasked"
+
+
+def test_display_available_skips_ssh_local_display_unless_explicit_cli(monkeypatch):
+    monkeypatch.setattr(auth.os, "name", "posix")
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("DISPLAY", ":1")
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 55555 10.0.0.2 22")
+    monkeypatch.delenv("SSH_TTY", raising=False)
+
+    # Background MCP calls skip unattended local VNC display over SSH.
+    assert auth.display_available() is False
+
+    # Explicit CLI --browser context overrides the SSH local-display guard.
+    token = auth._ALLOW_SSH_LOCAL_DISPLAY.set(True)
+    try:
+        assert auth.display_available() is True
+    finally:
+        auth._ALLOW_SSH_LOCAL_DISPLAY.reset(token)
+
+    # SSH X11 forwarding (localhost:10.0) remains available.
+    monkeypatch.setenv("DISPLAY", "localhost:10.0")
+    assert auth.display_available() is True
+
+
+def test_login_command_prefers_path_and_handles_spaces_and_missing_binary(
+    tmp_path, monkeypatch
+):
+    real_which = auth.shutil.which
+
+    # On PATH -> bare command.
+    monkeypatch.setattr(
+        auth.shutil, "which", lambda name, path=None: "/usr/local/bin/fit-courses-mcp"
+    )
+    assert auth.login_command() == "fit-courses-mcp login"
+
+    # Not on PATH, executable in venv with spaces -> shell-quoted without nested single quotes.
+    venv_dir = tmp_path / "my venv"
+    venv_dir.mkdir()
+    fake_bin = venv_dir / "fit-courses-mcp"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(
+        auth.shutil,
+        "which",
+        lambda name, path=None: real_which(name, path=path) if path else None,
+    )
+    monkeypatch.setattr(auth.sys, "executable", str(venv_dir / "python"))
+    cmd = auth.login_command()
+    assert cmd == f"'{fake_bin}' login"
+    # Verify backtick formatting avoids broken nested single quotes.
+    err_msg = f"Run `{cmd}` in a terminal."
+    assert "''" not in err_msg
+
+    # Non-executable file falls back to bare command.
+    fake_bin.chmod(0o644)
+    assert auth.login_command() == "fit-courses-mcp login"

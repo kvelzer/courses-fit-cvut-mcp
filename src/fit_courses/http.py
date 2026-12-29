@@ -62,7 +62,9 @@ class Document:
 
 
 class LoginNeeded(Exception):
-    pass
+    def __init__(self, url=None):
+        super().__init__()
+        self.url = url
 
 
 class Portal:
@@ -102,11 +104,11 @@ class Portal:
                     if response.is_redirect:
                         target = urljoin(url, response.headers.get("location", ""))
                         if target.startswith(IDP + "/"):
-                            raise LoginNeeded()
+                            raise LoginNeeded(url)
                         url = target
                         continue
                     if status == 401:
-                        raise LoginNeeded()
+                        raise LoginNeeded(url)
                     if status == 429 or (
                         status == 503 and "retry-after" in response.headers
                     ):
@@ -145,7 +147,7 @@ class Portal:
                                     item for item in markers if item not in block
                                 }
                                 if not markers:
-                                    raise LoginNeeded()
+                                    raise LoginNeeded(url)
                                 tail = block[-10:]
                             if sink is None:
                                 data.extend(chunk)
@@ -199,11 +201,13 @@ class Portal:
                 auth.outcome = "verified"
             return doc
 
+        refresh_url = url
         try:
             if url not in self.protected_urls or not auth.token:
                 try:
                     return await attempt(None)
-                except LoginNeeded:
+                except LoginNeeded as needed:
+                    refresh_url = needed.url or refresh_url
                     self.protected_urls.add(url)
                     if ctx is None:
                         raise CoursesError(
@@ -212,11 +216,11 @@ class Portal:
             if auth.token:
                 try:
                     return await attempt(auth.token)
-                except LoginNeeded:
-                    pass
+                except LoginNeeded as needed:
+                    refresh_url = needed.url or refresh_url
             if not allow_sign_in:
                 raise CoursesError("AUTH_REQUIRED: Open this page directly to sign in.")
-            await auth.sign_in(ctx, generation, target_url=url)
+            await auth.sign_in(ctx, generation, target_url=refresh_url)
             if auth.external_changes != external_changes or not auth.token:
                 raise CoursesError("IDENTITY_CHANGED: Retry after session change.")
             generation = auth.generation

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from mcp.shared.exceptions import McpError
 from pydantic import BaseModel
 
 from .auth import CoursesError
@@ -90,11 +91,19 @@ class Downloads:
                     "DOWNLOAD_NOT_APPROVED: This MCP client cannot show approval prompts. "
                     "Restart the server with --download-dir /absolute/folder to pre-approve a folder."
                 )
-            result = await ctx.elicit(
-                f"May FIT Courses save course files into {folder} (including its subfolders) for this session?",
-                AllowDownloads,
-            )
-            if result.action == "accept" and result.data.approve:
+            try:
+                result = await ctx.elicit(
+                    f"May FIT Courses save course files into {folder} (including its subfolders) for this session?",
+                    AllowDownloads,
+                )
+            except McpError:
+                raise CoursesError(
+                    "DOWNLOAD_NOT_APPROVED: This MCP client cannot show approval prompts. "
+                    "Restart the server with --download-dir /absolute/folder to pre-approve a folder."
+                ) from None
+            if result.action == "accept" and bool(
+                getattr(result.data, "approve", False)
+            ):
                 self.approved.append(folder)
                 return
             self.declined.add(folder)
@@ -133,11 +142,18 @@ class Downloads:
                 "OVERWRITE_NOT_APPROVED: Choose another filename or use a client with prompts."
             )
         async with self.lock:
-            result = await ctx.elicit(
-                f"Replace the existing file {target!s} with the downloaded attachment? Its current contents will be lost.",
-                AllowDownloads,
-            )
-            if result.action != "accept" or not result.data.approve:
+            try:
+                result = await ctx.elicit(
+                    f"Replace the existing file {target!s} with the downloaded attachment? Its current contents will be lost.",
+                    AllowDownloads,
+                )
+            except McpError:
+                raise CoursesError(
+                    "OVERWRITE_NOT_APPROVED: Choose another filename or use a client with prompts."
+                ) from None
+            if result.action != "accept" or not bool(
+                getattr(result.data, "approve", False)
+            ):
                 raise CoursesError("OVERWRITE_DECLINED: Existing file kept.")
 
     @contextmanager

@@ -1,19 +1,24 @@
 """HTTP-first FIT sign-in, semester discovery, optional Playwright fallback, and renewal consent."""
 
 import asyncio
+import contextvars
 import math
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from mcp.shared.exceptions import McpError
 from pydantic import BaseModel
 
 from .token_store import TokenStoreError, valid_token
@@ -94,6 +99,27 @@ def _allowed_auth_host(url):
     return None
 
 
+def _cookie_expired(morsel):
+    if not morsel.value:
+        return True
+    max_age = (morsel["max-age"] or "").strip()
+    if max_age:
+        try:
+            return int(max_age) <= 0
+        except ValueError:
+            pass
+    expires = (morsel["expires"] or "").strip()
+    if expires:
+        try:
+            dt = parsedate_to_datetime(expires)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp() <= time.time()
+        except (ValueError, OverflowError, TypeError):
+            pass
+    return False
+
+
 def _store_cookies(jar, host, response):
     for raw in response.headers.get_list("set-cookie"):
         parsed = SimpleCookie()
@@ -105,8 +131,7 @@ def _store_cookies(jar, host, response):
             domain = (morsel["domain"] or "").strip().lstrip(".").lower()
             if domain and domain != host:
                 continue
-            max_age = (morsel["max-age"] or "").strip()
-            if not morsel.value or max_age == "0":
+            if _cookie_expired(morsel):
                 jar[host].pop(name, None)
             else:
                 jar[host][name] = morsel.value
@@ -127,13 +152,50 @@ def _next_semester(code):
     return f"B{(year + 1) % 100:02d}1"
 
 
+_ALLOW_SSH_LOCAL_DISPLAY = contextvars.ContextVar(
+    "allow_ssh_local_display", default=False
+)
+
+
+def _ssh_local_display():
+    if os.name == "nt" or sys.platform == "darwin":
+        return False
+    if not (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
+        return False
+    if os.getenv("WAYLAND_DISPLAY"):
+        return False
+    display = (os.getenv("DISPLAY") or "").strip()
+    return bool(re.fullmatch(r":\d+(?:\.\d+)?", display))
+
+
 def display_available():
-    return bool(
+    has_display = bool(
         os.getenv("DISPLAY")
         or os.getenv("WAYLAND_DISPLAY")
         or os.name == "nt"
         or sys.platform == "darwin"
     )
+    if not has_display:
+        return False
+    if not _ALLOW_SSH_LOCAL_DISPLAY.get() and _ssh_local_display():
+        return False
+    return True
+
+
+def login_command():
+    if shutil.which("fit-courses-mcp"):
+        return "fit-courses-mcp login"
+    candidate = shutil.which(
+        "fit-courses-mcp", path=str(Path(sys.executable).parent)
+    )
+    if candidate:
+        quoted = (
+            subprocess.list2cmdline([candidate])
+            if os.name == "nt"
+            else shlex.quote(candidate)
+        )
+        return f"{quoted} login"
+    return "fit-courses-mcp login"
 
 
 def chrome_options(visible=False, driver=None):
@@ -325,7 +387,7 @@ async def _follow_auth_redirects(client, jar, method, url, *, data=None):
 async def http_login(username, password, *, client=None):
     if not username or not password:
         raise CoursesError(
-            "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
+            f"AUTH_REQUIRED: Run `{login_command()}` in a terminal to sign in to FIT Courses."
         )
     jar = {"courses.fit.cvut.cz": {}, "auth.fit.cvut.cz": {}}
     owns_client = client is None
@@ -406,34 +468,55 @@ async def http_login(username, password, *, client=None):
 async def http_refresh(refresh_token, target_url, *, client=None):
     if not refresh_token or not target_url or not _same_origin(target_url, ORIGIN):
         return None, None
-    jar = {"courses.fit.cvut.cz": {}}
+    jar = {"courses.fit.cvut.cz": {REFRESH_COOKIE: refresh_token}}
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=15)
     try:
-        response = await client.head(
-            target_url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Cookie": f"{REFRESH_COOKIE}={refresh_token}",
-            },
-            follow_redirects=False,
-        )
-        if response.status_code == 429 or (
-            response.status_code == 503 and "retry-after" in response.headers
-        ):
-            raise RateLimited(response.headers.get("retry-after", "1"))
-        if response.status_code >= 500 or response.status_code == 408:
-            raise CoursesError(
-                "UPSTREAM_ERROR: Could not refresh the session. Retry later."
+        current_url = urldefrag(target_url).url
+        visited = {current_url}
+        for _ in range(7):
+            current_refresh = jar["courses.fit.cvut.cz"].get(REFRESH_COOKIE)
+            if not current_refresh:
+                break
+            response = await client.head(
+                current_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Cookie": f"{REFRESH_COOKIE}={current_refresh}",
+                },
+                follow_redirects=False,
             )
-        _store_cookies(jar, "courses.fit.cvut.cz", response)
-        access_token = jar["courses.fit.cvut.cz"].get(COOKIE)
-        if not access_token:
-            return None, None
-        return access_token, jar["courses.fit.cvut.cz"].get(
-            REFRESH_COOKIE, refresh_token
-        )
+            if response.status_code == 429 or (
+                response.status_code == 503 and "retry-after" in response.headers
+            ):
+                raise RateLimited(response.headers.get("retry-after", "1"))
+            if response.status_code >= 500 or response.status_code == 408:
+                raise CoursesError(
+                    "UPSTREAM_ERROR: Could not refresh the session. Retry later."
+                )
+            _store_cookies(jar, "courses.fit.cvut.cz", response)
+            access_token = jar["courses.fit.cvut.cz"].get(COOKIE)
+            if access_token:
+                if not valid_token(access_token):
+                    return None, None
+                next_refresh = jar["courses.fit.cvut.cz"].get(REFRESH_COOKIE)
+                if next_refresh is not None and not valid_token(next_refresh):
+                    next_refresh = None
+                return access_token, next_refresh
+            if not jar["courses.fit.cvut.cz"].get(REFRESH_COOKIE):
+                break
+            if response.is_redirect and "location" in response.headers:
+                next_url = urldefrag(
+                    urljoin(current_url, response.headers["location"])
+                ).url
+                if not _same_origin(next_url, ORIGIN) or next_url in visited:
+                    break
+                visited.add(next_url)
+                current_url = next_url
+                continue
+            break
+        return None, None
     except (httpx.HTTPError, TimeoutError):
         raise CoursesError(
             "NETWORK_ERROR: Could not refresh the session. Retry later."
@@ -447,13 +530,13 @@ async def browser_login(username, password):
     visible = display_available()
     if not username and not visible:
         raise CoursesError(
-            "INTERACTION_REQUIRED: No display is available for browser sign-in. Run 'fit-courses-mcp login' in a terminal."
+            f"INTERACTION_REQUIRED: No display is available for browser sign-in. Run `{login_command()}` in a terminal."
         )
     async_playwright, BrowserError = _load_playwright()
     if async_playwright is None:
         raise CoursesError(
             "INTERACTION_REQUIRED: Interactive browser sign-in requires optional Playwright support "
-            "(install '.[browser]' and run 'playwright install chromium'), or run 'fit-courses-mcp login' in a terminal."
+            f"(install '.[browser]' and run 'playwright install chromium'), or run `{login_command()}` in a terminal."
         )
     try:
         async with async_playwright() as driver:
@@ -513,20 +596,31 @@ class Renew(BaseModel):
 
 async def ask_renewal(ctx):
     message = "May FIT Courses sign in again to renew your cookie for this session?"
-    capabilities = ctx.session.client_params.capabilities
+    try:
+        capabilities = ctx.session.client_params.capabilities
+    except AttributeError:
+        capabilities = None
     elicitation = getattr(capabilities, "elicitation", None)
     if elicitation is not None and (
         getattr(elicitation, "form", None) is not None
         or getattr(elicitation, "url", None) is None
     ):
-        result = await ctx.elicit(message, Renew)
-        return result.action == "accept" and result.data.approve
+        try:
+            result = await ctx.elicit(message, Renew)
+        except McpError:
+            raise CoursesError(
+                "INTERACTION_REQUIRED: Your MCP client could not show a renewal prompt. "
+                f"Run `{login_command()}` in a terminal."
+            ) from None
+        return result.action == "accept" and bool(
+            getattr(result.data, "approve", False)
+        )
     if display_available():
         async_playwright, BrowserError = _load_playwright()
         if async_playwright is None:
             raise CoursesError(
                 "INTERACTION_REQUIRED: Your MCP client does not support renewal prompts and optional browser support is not installed. "
-                "Run 'fit-courses-mcp login' (or update your secondary configuration), or install '.[browser]' and run 'playwright install chromium'."
+                f"Run `{login_command()}` (or update your secondary configuration), or install '.[browser]' and run 'playwright install chromium'."
             )
         try:
             async with async_playwright() as driver:
@@ -539,15 +633,18 @@ async def ask_renewal(ctx):
                         <p>{message}</p><button onclick="window.choice='yes'">Allow for this session</button>
                         <button onclick="window.choice='no'">Decline</button>""")
                     decision = await page.wait_for_function(
-                        "window.choice", timeout=120000
+                        "window.choice", timeout=45000
                     )
                     return await decision.json_value() == "yes"
                 finally:
                     await browser.close()
         except BrowserError:
-            return False
+            raise CoursesError(
+                "INTERACTION_REQUIRED: Could not complete browser renewal confirmation. "
+                f"Run `{login_command()}` in a terminal."
+            ) from None
     raise CoursesError(
-        "INTERACTION_REQUIRED: Run 'fit-courses-mcp login' in a terminal (or update your secondary configuration and restart)."
+        f"INTERACTION_REQUIRED: Run `{login_command()}` in a terminal (or update your secondary configuration and restart)."
     )
 
 
@@ -637,18 +734,18 @@ class Authentication:
             return
         if not self.token:
             raise CoursesError(
-                "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
+                f"AUTH_REQUIRED: Run `{login_command()}` in a terminal to sign in to FIT Courses."
             )
         if self.outcome == "login_failed":
             raise CoursesError(
-                "AUTH_FAILED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+                f"AUTH_FAILED: Run `{login_command()}` in a terminal to sign in again."
             )
         if self.refresh_token and target_url:
             async with self.token_store.refresh_lock():
                 if await self._reload_stored_tokens():
                     if not self.token:
                         raise CoursesError(
-                            "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal."
+                            f"AUTH_REQUIRED: Run `{login_command()}` in a terminal."
                         )
                     return
                 refreshed, next_refresh = await http_refresh(
@@ -663,13 +760,14 @@ class Authentication:
         if not (display_available() and async_playwright is not None):
             raise CoursesError(
                 "AUTH_REQUIRED: Your saved FIT Courses session expired. "
-                "Run 'fit-courses-mcp login' in a terminal, then retry."
+                f"Run `{login_command()}` in a terminal, then retry."
             )
         if self.approval == "unasked":
             self.approval = "granted" if await ask_renewal(ctx) else "declined"
         if self.approval != "granted":
             raise CoursesError(
-                "RENEWAL_DECLINED: Run 'fit-courses-mcp login' in a terminal to sign in again."
+                "RENEWAL_DECLINED: Your saved FIT Courses session expired and interactive browser renewal was not approved. "
+                f"Run `{login_command()}` in a terminal to sign in again."
             )
         try:
             tokens = await browser_login(None, None)
@@ -713,7 +811,7 @@ class Authentication:
                     self.refresh_token = None
             elif not self.username:
                 raise CoursesError(
-                    "AUTH_REQUIRED: Run 'fit-courses-mcp login' in a terminal to sign in to FIT Courses."
+                    f"AUTH_REQUIRED: Run `{login_command()}` in a terminal to sign in to FIT Courses."
                 )
             try:
                 if self.username:
@@ -732,7 +830,7 @@ class Authentication:
                             )
                             raise CoursesError(
                                 f"{prefix}{detail} Install optional '.[browser]' support (and run 'playwright install chromium') "
-                                "or run 'fit-courses-mcp login' in a terminal."
+                                f"or run `{login_command()}` in a terminal."
                             ) from None
                 else:
                     tokens = await browser_login(None, None)
